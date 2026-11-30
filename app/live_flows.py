@@ -5,11 +5,20 @@ AIOStreams has no read-only role, so the login this uses could also stop streams
 ever sends is the login itself: everything else goes through aio_get, which refuses any path outside READS.
 
 TorBox (optional, TORBOX_API_KEY): a separate thread reads TorBox's public status page and, with the key, only GETs the
-account and the torrent list (TORBOX_READS) once a minute. The key stays on the server; no torrent names reach the page.
+account and the torrent list once a minute for the panel, which gets counts only. The TorBox tab lists the torrents with their
+names and, only when FLOWS_PASSWORD is set, TorBox's own controls: reannounce, resume, rename, delete, queue start/remove, add
+by magnet or .torrent, and download links. Every TorBox call goes through torbox_get or torbox_send, which refuse paths
+outside TORBOX_READS and TORBOX_WRITES. Never the "all" flag: one item per request. The key never reaches the browser.
+With FLOWS_HIDE_VIEWERS on there is no tab, since torrent names say what people watch.
 
-History and events are saved to FLOWS_DATA every 30 s and on shutdown. Stream URLs never reach the browser or the disk, only a source label.
+Traffic per day: AIOStreams' API only gives the current 30 days and doesn't say which source the bytes came from. Live Flows
+keeps every day it sees, and splits each day by source label from the finished streams in AIOStreams' history (kept 7 days by
+default) plus the streams still playing. Days from before it started counting stay unsplit.
+
+History, events and the daily figures are saved to FLOWS_DATA every 30 s and on shutdown. Stream URLs never reach the browser or the disk, only a source label.
 """
 import base64
+import binascii
 import collections
 import hashlib
 import hmac
@@ -35,13 +44,18 @@ SAVE_EVERY = 30
 ICONS = ("/icons/icon-180.png", "/icons/icon-192.png", "/icons/icon-512.png")
 LOGIN_RETRY = 300
 LOGIN_RETRY_UNREACHABLE = 15   # AIOStreams not listening yet, e.g. both just started
+DAY_MS = 86400000
+SPLIT_EVERY = 300
+SPLIT_DAYS = 8                  # AIOStreams keeps finished streams 7 days unless STREAMS_HISTORY_RETENTION_DAYS says otherwise
+SPLIT_PAGE = 500                # the most AIOStreams returns at once
+SPLIT_PAGES = 10
 READS = (
     "/dashboard/streams/live",
     "/dashboard/streams/history?limit=8",
     "/dashboard/streams/bandwidth?window=30d",
     "/dashboard/analytics/addons?range=24h",
     "/dashboard/system",
-)
+) + tuple(f"/dashboard/streams/history?limit={SPLIT_PAGE}&offset={i * SPLIT_PAGE}" for i in range(SPLIT_PAGES))
 
 
 def env_on(name):
@@ -68,7 +82,11 @@ TORBOX_KEY = os.environ.get("TORBOX_API_KEY", "").strip()
 TORBOX_PARTS = [p.strip() for p in os.environ.get("TORBOX_STATUS_PARTS", "API,Database,Public torrents,Private torrents").split(",") if p.strip()]
 TORBOX_API = "https://api.torbox.app/v1/api"
 TORBOX_STATUS = "https://status.torbox.app/index.json"
-TORBOX_READS = ("/user/me", "/torrents/mylist")
+TORBOX_READS = ("/user/me", "/torrents/mylist", "/queued/getqueued", "/torrents/requestdl")
+TORBOX_WRITES = ("/torrents/controltorrent", "/queued/controlqueued", "/torrents/edittorrent", "/torrents/createtorrent")
+TORBOX_TORRENT_OPS = ("reannounce", "resume", "delete")
+TORBOX_QUEUE_OPS = ("start", "delete")
+TAB_CACHE = 30
 TORBOX_EVERY = 60
 TORBOX_PLANS = {0: "Free", 1: "Essential", 2: "Pro", 3: "Standard"}
 
@@ -82,6 +100,9 @@ _geo = {}
 _seen = {"viewers": {}, "feed_ok": None}
 _aio = {"cookie": None, "retry": 0, "error": None}
 _save_failed = {"said": False}
+# Bytes served per UTC day (day start in ms -> bytes), and the same days by source label (-> {label: bytes}). Kept for good.
+daily = {}
+split = {}
 
 
 def save():
@@ -91,7 +112,8 @@ def save():
     try:
         tmp = DATA_FILE + ".tmp"
         with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
-            json.dump({"hidden": HIDE, "history": list(history), "events": list(events), "viewers": _seen["viewers"]}, f)
+            json.dump({"hidden": HIDE, "history": list(history), "events": list(events), "viewers": _seen["viewers"],
+                       "daily": sorted(daily.items()), "split": split}, f)
         os.replace(tmp, DATA_FILE)
         _save_failed["said"] = False
     except (OSError, RuntimeError, ValueError) as e:
@@ -113,6 +135,7 @@ def load():
         viewers = dict(saved["viewers"]) if keep else {}
         if not all(isinstance(e, dict) for e in saved_events):
             raise ValueError("events")
+        saved_daily, saved_split = saved.get("daily") or [], saved.get("split") or {}
     except FileNotFoundError:
         return
     except (OSError, ValueError, KeyError, TypeError, IndexError, AttributeError) as e:
@@ -124,6 +147,34 @@ def load():
         history.append([now, None])
     events.extend(saved_events)
     _seen["viewers"] = viewers
+    merge_daily(saved_daily)
+    merge_split(saved_split)
+
+
+def merge_daily(days):
+    """Max per day: today's total only grows, and the first day of AIOStreams' window is a partial one."""
+    for d in days if isinstance(days, list) else []:
+        try:
+            t, b = int(d[0]), int(d[1] or 0)
+        except (TypeError, ValueError, IndexError):
+            continue
+        if t % DAY_MS == 0 and b > daily.get(t, 0):
+            daily[t] = b
+
+
+def merge_split(days):
+    """Max per day and label: a finished stream leaves the live feed a few minutes before the history sums catch up."""
+    for t, by in (days.items() if isinstance(days, dict) else []):
+        try:
+            t = int(t)
+        except (TypeError, ValueError):
+            continue
+        if t % DAY_MS or not isinstance(by, dict):
+            continue
+        day = split.setdefault(t, {})
+        for label, b in by.items():
+            if isinstance(b, (int, float)) and not isinstance(b, bool) and b > day.get(str(label), 0):
+                day[str(label)] = int(b)
 
 
 def stop(*_args):
@@ -197,12 +248,13 @@ class TorBoxRefused(Exception):
     pass
 
 
-def torbox_get(path):
-    """GET one TorBox API path with the key. The only way this program uses the key: it never sends anything else to TorBox."""
+def torbox_get(path, params=None):
+    """GET one TorBox API path with the key. Only paths in TORBOX_READS."""
     if path not in TORBOX_READS:
         raise ValueError("not an allowed TorBox read")
-    req = urllib.request.Request(TORBOX_API + path, headers={"Authorization": "Bearer " + TORBOX_KEY, "Accept": "application/json",
-                                                             "User-Agent": "aiostreams-live-flows"})
+    url = TORBOX_API + path + ("?" + urllib.parse.urlencode(params) if params else "")
+    req = urllib.request.Request(url, headers={"Authorization": "Bearer " + TORBOX_KEY, "Accept": "application/json",
+                                               "User-Agent": "aiostreams-live-flows"})
     try:
         with _opener.open(req, timeout=10) as r:
             body = json.load(r)
@@ -213,6 +265,166 @@ def torbox_get(path):
     if not isinstance(body, dict) or not body.get("success", True):
         raise ValueError("TorBox said no")
     return body.get("data")
+
+
+class TorBoxSaid(ValueError):
+    """TorBox refused an action and said why ("not cached", "too many active"...): the page shows its words."""
+
+
+def torbox_send(method, path, body, content_type):
+    """Send one change to TorBox. Only paths in TORBOX_WRITES, and only from the tab's buttons."""
+    if path not in TORBOX_WRITES:
+        raise ValueError("not an allowed TorBox change")
+    req = urllib.request.Request(TORBOX_API + path, data=body, method=method, headers={
+        "Authorization": "Bearer " + TORBOX_KEY, "Accept": "application/json", "User-Agent": "aiostreams-live-flows", "Content-Type": content_type})
+    try:
+        with _opener.open(req, timeout=60) as r:
+            out = json.load(r)
+    except urllib.error.HTTPError as e:
+        if e.code in (401, 403):
+            raise TorBoxRefused() from None
+        try:
+            out = json.load(e)
+        except ValueError:
+            raise ValueError(f"status {e.code}") from None
+        raise TorBoxSaid(str(out.get("detail") or out.get("error") or f"TorBox answered {e.code}")[:200]) from None
+    if not isinstance(out, dict) or not out.get("success", True):
+        raise TorBoxSaid(str((out or {}).get("detail") or (out or {}).get("error") or "TorBox said no")[:200])
+    with lock:
+        for k in ("tb:mylist", "tb:queued", "tb:me"):
+            _cache.pop(k, None)  # the next read shows the change
+    return out
+
+
+def torbox_multipart(path, fields, file=None):
+    boundary = "liveflows" + hashlib.sha256(os.urandom(16)).hexdigest()[:24]
+    parts = [f'--{boundary}\r\nContent-Disposition: form-data; name="{name}"\r\n\r\n{value}\r\n'.encode() for name, value in fields.items()]
+    if file:
+        safe = "".join(c for c in file[0] if c.isalnum() or c in "._- ")[:120] or "upload.torrent"
+        parts.append(f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="{safe}"\r\nContent-Type: application/x-bittorrent\r\n\r\n'.encode() + file[1] + b"\r\n")
+    parts.append(f"--{boundary}--\r\n".encode())
+    return torbox_send("POST", path, b"".join(parts), "multipart/form-data; boundary=" + boundary)
+
+
+def tab_enabled():
+    return bool(TORBOX_KEY or DEMO) and not HIDE
+
+
+def tab_controls():
+    """Buttons only behind a page password: they change the TorBox account, and anyone who can open the page could use them."""
+    return tab_enabled() and bool(PAGE_PASSWORD) and not DEMO
+
+
+def tb_num(v):
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        return None
+
+
+def tab_torrent(t, playing):
+    files = [f for f in (t.get("files") or []) if isinstance(f, dict)]
+    names = {str(f.get("short_name") or f.get("name") or "").rsplit("/", 1)[-1] for f in files}
+    h = str(t.get("hash") or "")
+    return {
+        "id": t.get("id"), "name": str(t.get("name") or ""), "size": tb_num(t.get("size")), "progress": tb_num(t.get("progress")),
+        "state": str(t.get("download_state") or ""), "down": tb_num(t.get("download_speed")), "up": tb_num(t.get("upload_speed")),
+        "seeds": t.get("seeds"), "peers": t.get("peers"), "eta": t.get("eta"), "cached": t.get("cached"),
+        "finished": t.get("download_finished"), "present": t.get("download_present"), "private": t.get("private"),
+        "created": t.get("created_at"), "cached_at": t.get("cached_at"), "tags": t.get("tags") or [],
+        "tracker_message": str(t.get("tracker_message") or "")[:300],
+        # mylist leaves "magnet" empty; the info hash is all a magnet link needs.
+        "magnet": t.get("magnet") or (f"magnet:?xt=urn:btih:{h}&dn={urllib.parse.quote(str(t.get('name') or ''))}" if h else ""),
+        "files": [{"id": f.get("id"), "name": str(f.get("short_name") or f.get("name") or "")[-160:], "size": tb_num(f.get("size"))} for f in files[:60]],
+        "files_total": len(files),
+        "playing": bool(names & playing),
+    }
+
+
+def tab_state():
+    """What the TorBox tab shows: plan, torrents and queue. Read every 30 s while the tab is open."""
+    out = {"enabled": tab_enabled(), "controls": tab_controls(), "password": bool(PAGE_PASSWORD), "demo": DEMO,
+           "fetched": int(time.time()), "error": None, "torrents": [], "queued": [], "account": None}
+    if not out["enabled"]:
+        return out
+    with lock:
+        streams = ((state.get("viewers") or {}).get("streams") or [])
+    debrid = SOURCE_NAMES.get("debrid", "Debrid")
+    playing = {str(s.get("file") or "").rsplit("/", 1)[-1] for s in streams if s.get("source") == debrid and s.get("file")}
+    read = (lambda p, params=None: demo.torbox_tab(p)) if demo else torbox_get
+    try:
+        torrents = cached("tb:mylist", TAB_CACHE, lambda: read("/torrents/mylist", {"bypass_cache": "false"}) or [])
+        out["torrents"] = sorted((tab_torrent(t, playing) for t in torrents if isinstance(t, dict)), key=lambda t: str(t.get("created") or ""), reverse=True)
+        me = cached("tb:me", TAB_CACHE, lambda: read("/user/me")) or {}
+        out["account"] = {"plan": TORBOX_PLANS.get(me.get("plan")), "expires": me.get("premium_expires_at"), "renews": me.get("is_subscribed") is True}
+        queued = cached("tb:queued", TAB_CACHE, lambda: read("/queued/getqueued", {"type": "torrent"}) or [])
+        out["queued"] = [{"id": q.get("id"), "name": str(q.get("name") or ""), "created": q.get("created_at")} for q in queued if isinstance(q, dict)]
+    except TorBoxRefused:
+        _cache.pop("tb:mylist", None)
+        out["error"] = "TorBox refused the API key. Check TORBOX_API_KEY"
+    except (OSError, ValueError, AttributeError, TypeError):
+        out["error"] = "Can't reach TorBox's API"
+    return out
+
+
+def tab_link(torrent_id, file_id):
+    """A download link for one file, or a zip of all. TorBox makes the link; the key never goes to the browser."""
+    params = {"token": TORBOX_KEY, "torrent_id": int(torrent_id), "redirect": "false"}
+    if file_id not in (None, "", "zip"):
+        params["file_id"] = int(file_id)
+    else:
+        params["zip_link"] = "true"
+    data = torbox_get("/torrents/requestdl", params)
+    if not isinstance(data, str) or not data.startswith("https://"):
+        raise ValueError("TorBox gave no link")
+    return data
+
+
+def tab_action(body):
+    """One button press. Returns the text the page shows."""
+    op, item = str(body.get("op") or ""), body.get("id")
+    label = str(body.get("name") or item or "")[:120]
+    if op in TORBOX_TORRENT_OPS:
+        torbox_send("POST", "/torrents/controltorrent", json.dumps({"torrent_id": int(item), "operation": op}).encode(), "application/json")
+        done = {"reannounce": "reannounced", "resume": "resumed", "delete": "deleted"}[op]
+    elif op in ("queue_start", "queue_delete"):
+        torbox_send("POST", "/queued/controlqueued", json.dumps({"queued_id": int(item), "operation": op.split("_", 1)[1]}).encode(), "application/json")
+        done = "started from the queue" if op == "queue_start" else "removed from the queue"
+    elif op == "rename":
+        name = str(body.get("new_name") or "").strip()
+        if not name or len(name) > 300:
+            raise TorBoxSaid("The name must be 1 to 300 characters")
+        # edittorrent overwrites what it is sent: the current tags go along so a rename never wipes them.
+        tags = [str(t) for t in (body.get("tags") or [])][:50]
+        torbox_send("PUT", "/torrents/edittorrent", json.dumps({"torrent_id": int(item), "name": name, "tags": tags}).encode(), "application/json")
+        done = "renamed to " + name[:120]
+    elif op == "add":
+        magnet, f = body.get("magnet"), body.get("file")
+        file = (str(f.get("name") or "upload.torrent"), base64.b64decode(f.get("data") or "", validate=True)) if isinstance(f, dict) else None
+        if not magnet and not file:
+            raise TorBoxSaid("Give a magnet link or a .torrent file")
+        if magnet and not str(magnet).startswith("magnet:?"):
+            raise TorBoxSaid("That isn't a magnet link")
+        if file and len(file[1]) > 5 * 2**20:
+            raise TorBoxSaid("The .torrent file is over 5 MB")
+        seed = int(body.get("seed") or 1)
+        fields = {"seed": str(seed) if seed in (1, 2, 3) else "1", "allow_zip": "true"}
+        if magnet:
+            fields["magnet"] = str(magnet)[:8000]
+        if body.get("new_name"):
+            fields["name"] = str(body["new_name"])[:300]
+        if body.get("only_cached"):
+            fields["add_only_if_cached"] = "true"
+        if body.get("as_queued"):
+            fields["as_queued"] = "true"
+        out = torbox_multipart("/torrents/createtorrent", fields, file)
+        detail = str(out.get("detail") or "Added")[:200]
+        event("info", "TorBox: added " + (str(body.get("new_name") or "") or (file[0] if file else "a magnet link"))[:120] + " · " + detail)
+        return detail
+    else:
+        raise TorBoxSaid("Unknown action")
+    event("warn" if op in ("delete", "queue_delete") else "info", f"TorBox: {label} {done}")
+    return f"{label} {done}"
 
 
 def torbox_status_page():
@@ -474,6 +686,41 @@ def viewer_events(feed):
     _seen["viewers"] = current
 
 
+def finished_by_day():
+    """Bytes of finished streams per UTC day (by start) and source label, over the days AIOStreams still has."""
+    days, since = {}, int(time.time() * 1000) - SPLIT_DAYS * DAY_MS
+    for i in range(SPLIT_PAGES):
+        data, _e = aio_get(f"/dashboard/streams/history?limit={SPLIT_PAGE}&offset={i * SPLIT_PAGE}")
+        if data is None:
+            return None
+        entries = data.get("entries") if isinstance(data.get("entries"), list) else []
+        for e in entries:
+            t = e.get("startedAt") if isinstance(e, dict) else None
+            if isinstance(t, int) and t >= since:
+                day = days.setdefault(t - t % DAY_MS, {})
+                label = source_of(e.get("transport"), e.get("displayUrl"))
+                day[label] = day.get(label, 0) + (e.get("bytesServed") or 0)
+        if len(entries) < SPLIT_PAGE or not isinstance(entries[-1], dict) or (entries[-1].get("endedAt") or 0) < since:
+            break
+    return days
+
+
+def count_days(feed, st):
+    finished = cached("split", SPLIT_EVERY, finished_by_day)
+    if finished is not None and feed["ok"]:
+        # Streams still playing count toward the day they started.
+        finished = {t: dict(by) for t, by in finished.items()}
+        for s in feed["streams"]:
+            t = s.get("started")
+            if isinstance(t, int) and t:
+                day = finished.setdefault(t - t % DAY_MS, {})
+                day[s["source"]] = day.get(s["source"], 0) + (s.get("served") or 0)
+    with lock:
+        merge_daily((st.get("bandwidth") or {}).get("days"))
+        if finished is not None:
+            merge_split(finished)
+
+
 def poll():
     feed = viewers()
     if _seen["feed_ok"] is not None and _seen["feed_ok"] != feed["ok"]:
@@ -485,6 +732,8 @@ def poll():
         viewer_events(feed)
     to_viewers = feed.get("total_bps", 0) * 8 / 1e6 if feed["ok"] else None
     history.append([int(time.time() * 1000), to_viewers])
+    st = stats()
+    count_days(feed, st)
     with lock:
         state.update({
             "ready": True,
@@ -494,7 +743,8 @@ def poll():
             "version": read_version(),
             "to_viewers": to_viewers,
             "viewers": feed,
-            "stats": stats(),
+            "stats": st,
+            "torbox_tab": tab_enabled(),
             "history": list(history),
             "events": list(events)[:15],
         })
@@ -563,6 +813,22 @@ class Handler(http.server.BaseHTTPRequestHandler):
             with lock:
                 body = json.dumps(state).encode()
             self.send(200, "application/json", body)
+        elif path == "/api/torbox/state":
+            self.send(200, "application/json", json.dumps(tab_state()).encode())
+        elif path == "/api/torbox/link":
+            q = urllib.parse.parse_qs(self.path.partition("?")[2])
+            if not tab_controls():
+                return self.send_json(403, {"error": "Download links need FLOWS_PASSWORD"})
+            try:
+                self.send_json(200, {"url": tab_link(q.get("t", [""])[0], q.get("f", [""])[0])})
+            except TorBoxRefused:
+                self.send_json(502, {"error": "TorBox refused the API key"})
+            except (OSError, ValueError):
+                self.send_json(502, {"error": "TorBox gave no link"})
+        elif path == "/api/daily":
+            with lock:
+                body = json.dumps({"days": sorted(daily.items()), "split": split}).encode()
+            self.send(200, "application/json", body)
         elif re.fullmatch(r"/flags/[a-z]{2}\.svg", path):
             try:
                 with open(os.path.join(HERE, path.lstrip("/")), "rb") as f:
@@ -571,6 +837,40 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 self.send(404, "text/plain", b"not found")
         else:
             self.send(404, "text/plain", b"not found")
+
+    def send_json(self, code, data):
+        self.send(code, "application/json", json.dumps(data).encode())
+
+    def do_POST(self):
+        """Only the TorBox tab's buttons. The page password is required, and so is a header no other site can send without asking."""
+        path = self.path.split("?", 1)[0]
+        if path != "/api/torbox/action":
+            return self.send(404, "text/plain", b"not found")
+        if not self.allowed():
+            return self.send(401, "text/plain", b"password required", [("WWW-Authenticate", 'Basic realm="AIOStreams Live Flows", charset="UTF-8"')])
+        if self.headers.get("X-Live-Flows") != "1":
+            return self.send_json(403, {"error": "Missing header"})
+        if not tab_controls():
+            return self.send_json(403, {"error": "The buttons need FLOWS_PASSWORD" if tab_enabled() and not DEMO else "Not available here"})
+        try:
+            n = int(self.headers.get("Content-Length") or 0)
+            if n > 8 * 2**20:
+                return self.send_json(413, {"error": "Too large"})
+            body = json.loads(self.rfile.read(n) or b"{}")
+            if not isinstance(body, dict):
+                raise ValueError("body")
+        except ValueError:
+            return self.send_json(400, {"error": "Bad request"})
+        try:
+            return self.send_json(200, {"ok": True, "detail": tab_action(body)})
+        except TorBoxRefused:
+            return self.send_json(502, {"error": "TorBox refused the API key"})
+        except TorBoxSaid as e:
+            return self.send_json(502, {"error": str(e)})
+        except (TypeError, ValueError, binascii.Error):
+            return self.send_json(400, {"error": "Bad request"})
+        except OSError:
+            return self.send_json(502, {"error": "Can't reach TorBox's API"})
 
     def log_message(self, *args):
         pass
@@ -594,6 +894,9 @@ def start_demo():
     import demo as demo_module
     demo = demo_module
     _geo.update(demo.COUNTRIES)
+    days, by = demo.days()
+    merge_daily(days)
+    merge_split(by)
     for t, mbit in demo.backfill(POINTS, STEP):
         history.append([t, mbit])
 
@@ -608,6 +911,8 @@ if __name__ == "__main__":
         load()
     signal.signal(signal.SIGTERM, stop)
     print(f"AIOStreams Live Flows on {BIND}:{PORT}" + (" (demo data)" if DEMO else ""), flush=True)
+    # Said either way, so a key that never reached the container shows up in the container's log.
+    print("TorBox panel on" if TORBOX_KEY or DEMO else "TorBox panel off: no TORBOX_API_KEY in the container", flush=True)
     threading.Thread(target=poller, daemon=True).start()
     if TORBOX_KEY or DEMO:
         threading.Thread(target=torbox_loop, daemon=True).start()

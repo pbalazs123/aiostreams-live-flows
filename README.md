@@ -39,13 +39,13 @@
 |---|---|
 | **Who is watching** | IP address, country flag, username, file, position, speed and state of every stream |
 | **Where it comes from** | Streams grouped by source: debrid, Usenet or the addon's host name |
-| **Traffic** | Speed over the last 15 minutes and data served per day for 30 days |
+| **Traffic** | Speed over the last 15 minutes, and data served per day split by source. Page back 30 days at a time, as far as Live Flows has counted |
 | **Addon health** | Requests, errors and response times from the last 24 hours. Failing addons show in the status at the top |
-| **TorBox (optional)** | With your TorBox API key: TorBox's service status, your plan and when it ends, and torrent counts, with a status light on the debrid bubble |
+| **TorBox (optional)** | With your TorBox API key: a panel with TorBox's service status, your plan and torrent counts, a status light on the debrid bubble, and a TorBox tab with your torrents. With a page password the tab also has TorBox's buttons: add, delete, rename, reannounce and download links |
 | **Server usage** | The host's CPU, memory and disk usage, with no agent to install |
 | **Phones and tablets** | A layout for small screens, and it can be installed as an app |
-| **Survives restarts** | The chart and recent events are saved to a Docker volume |
-| **History** | Recently finished streams and how they ended |
+| **Survives restarts** | The chart, recent events and daily traffic are saved to a Docker volume |
+| **History** | Recently finished streams, who watched them and how they ended |
 | **Private by default** | Opens on the local machine only, loads nothing from outside, and has a server-side setting to hide viewers |
 
 ---
@@ -102,7 +102,8 @@ docker compose up -d
 Open <http://127.0.0.1:8300> on that machine. On a remote server, use an SSH tunnel:
 `ssh -L 8300:127.0.0.1:8300 you@server`.
 
-To update, run `docker compose pull && docker compose up -d`. To remove it, run `docker compose down -v` (`-v` also deletes the
+To update, run `docker compose pull && docker compose up -d`. When the [changelog](CHANGELOG.md) says `compose.yaml` changed,
+download it again first (or copy the change into your own). To remove it, run `docker compose down -v` (`-v` also deletes the
 saved data), then remove the `liveflows` user from AIOStreams.
 
 ### 📱 Use it as an app
@@ -126,7 +127,7 @@ It shows live numbers only, so it has no offline mode.
 | `AIOSTREAMS_USER`, `AIOSTREAMS_PASSWORD` | The admin login. Required |
 | `FLOWS_PASSWORD` | Asks for a password on the page. Any username works |
 | `FLOWS_HIDE_VIEWERS` | `1` removes IPs, usernames, countries and filenames on the server, so no browser ever gets them |
-| `TORBOX_API_KEY` | Optional. Your TorBox API key turns on the TorBox panel. Read [TorBox](#torbox) first |
+| `TORBOX_API_KEY` | Optional. Your TorBox API key turns on the TorBox panel and tab. Read [TorBox](#torbox) first |
 | `TORBOX_STATUS_PARTS` | Which parts of [TorBox's status page](https://status.torbox.app) count. Default `API,Database,Public torrents,Private torrents` |
 | `FLOWS_SOURCE_NAMES` | Nicer source names, such as `debrid=TorBox,addon.example.org=My addon`. The keys are `debrid`, `usenet`, `other` or a host name |
 | `FLOWS_DEMO` | `1` shows simulated data, never contacts AIOStreams and saves nothing |
@@ -151,11 +152,18 @@ this, but you are still trusting this program with an admin login.
 ### TorBox
 
 Optional, and off unless `TORBOX_API_KEY` is set. Once a minute Live Flows reads TorBox's public status page, which needs no key, and
-with the key it only reads your account and your torrent list. The code refuses any other TorBox call, and the tests check this.
+with the key your account and your torrent list, for the panel on the main page. The panel gets counts only.
 
-- **The key is a full key.** TorBox has no read-only keys, so it could also add or delete torrents. It stays on the server and is never saved.
-- **Only counts reach the page:** your plan, when it ends or renews, and how many torrents are downloading, inactive or failed.
-  No torrent names, hashes or your email.
+The **TorBox tab** lists your torrents and the queue, with names, files, sizes and state, like torbox.app. It reads them every
+30 seconds while it is open.
+
+- **The buttons need `FLOWS_PASSWORD`.** Add download (magnet or .torrent), delete, rename, reannounce, resume, start or remove from
+  the queue, and download links change your TorBox account, so without a page password the tab is read only. Each button acts on
+  one torrent; Live Flows never uses TorBox's "all" option. Deletes and adds show in Recent events.
+- **The key is a full key.** TorBox has no read-only keys. It stays on the server and is never saved or sent to the browser.
+  The code only makes the TorBox calls on its two lists (reads and changes), and the tests check this.
+- **Torrent names show on the tab,** and they say what people watch. With `FLOWS_HIDE_VIEWERS=1` there is no tab.
+- Your email never reaches the page.
 - **The light goes on the debrid bubble.** AIOStreams doesn't say which debrid service a stream uses, so set
   `FLOWS_SOURCE_NAMES=debrid=TorBox` if TorBox is your only one.
 - It is the only thing that makes Live Flows contact anything besides AIOStreams: `api.torbox.app` and `status.torbox.app`.
@@ -175,6 +183,7 @@ The page shows your viewers' IP addresses and what they are watching, so treat i
 - Stream URLs never reach the browser or the disk, only the source label.
 - The last 15 minutes of the chart and the last 40 events are saved in the `live-flows-data` volume, in a file only its owner can read. **That file holds viewer IPs
   and filenames**, unless `FLOWS_HIDE_VIEWERS=1` is on. Turning that setting on also removes what was saved before.
+- Daily traffic, total and per source label, is saved there too and kept, so you can page back through it. It holds no viewer data.
 - Your AIOStreams login is never saved.
 - Country lookups use a copy of the DB-IP file inside the image, so viewer IPs aren't sent anywhere.
 - Your TorBox key is never saved or sent to the browser.
@@ -190,6 +199,9 @@ The page shows your viewers' IP addresses and what they are watching, so treat i
 - **It uses AIOStreams' internal dashboard API,** which isn't a public API and can change. If an update breaks it, the page says so.
 - **AIOStreams doesn't say which debrid service a stream uses.** Those show as "Debrid", and `FLOWS_SOURCE_NAMES` can rename them.
 - **Addon error counts come from AIOStreams' analytics,** and can miss some errors.
+- **The split by source starts when Live Flows does.** AIOStreams' daily totals don't say where the bytes came from, and it keeps
+  the per-stream history that does for only 7 days (`STREAMS_HISTORY_RETENTION_DAYS`). So on the first day the split covers the last
+  week, and older days show as "Not split". A stream counts toward the day it started, so a split day can differ a little from the total.
 - **Disk usage is for the disk holding AIOStreams' container.** It can read a little higher than `df`, because AIOStreams appears to count space reserved for root as used.
 - **One AIOStreams instance.** Several replicas haven't been tried.
 

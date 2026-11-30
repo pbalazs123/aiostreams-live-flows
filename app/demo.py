@@ -15,6 +15,7 @@ SESSIONS = [
     ("c", "clara", "192.0.2.140", "Tears.of.Steel.2012.1080p.WEB-DL.mkv", 6 * GB, "https://x/debrid/playback/x", "proxy", 1100, 0.7, 11),
     ("d", "dani", "2001:db8:51::8", "Night.of.the.Living.Dead.1968.1080p.BluRay.mkv", 12 * GB, "https://x/usenet/x", "usenet", 1800, 0.6, 18),
 ]
+USERS = {s[2]: s[1] for s in SESSIONS} | {"203.0.113.90": "eszter"}
 ADDONS = [("comet", 1840, 3, 0.2, 620), ("mediafusion", 1612, 12, 0.7, 910), ("torbox-search", 1533, 0, 0.0, 340), ("newznab", 702, 21, 3.0, 2300)]
 ENDED = [
     ("Elephants.Dream.2006.1080p.BluRay.mkv", "203.0.113.90", "idle", 6, 41, 3.2),
@@ -55,20 +56,39 @@ def backfill(points, step):
         yield int(t * 1000), live(t)["summary"]["totalBytesPerSec"] * 8 / 1e6
 
 
+def day_bytes(i):
+    """Bytes for day i, where 30 is today, as in AIOStreams' 30-day bandwidth series."""
+    return int((34 + 22 * math.sin(i / 2.3) + 15 * math.sin(i * 1.7)) * GB)
+
+
+def days():
+    """90 days of totals, split by source for the last 40, so paging back and the "Not split" part both show."""
+    day = 86400000
+    today = int(time.time() * 1000) // day * day
+    totals, split = [], {}
+    for k in range(90):
+        t, b = today - k * day, day_bytes(30 - k)
+        totals.append([t, b])
+        if k < 40:
+            w = 0.5 + 0.15 * math.sin(k / 3)
+            split[t] = {"Debrid": int(b * w), "addon.example.org": int(b * (0.82 - w)), "Usenet": b - int(b * w) - int(b * (0.82 - w))}
+    return totals, split
+
+
 def read(path):
     now = time.time()
     if path == "/dashboard/streams/live":
         return live(now)
     if path.startswith("/dashboard/streams/history"):
         return {"entries": [{
-            "id": name, "transport": "proxy", "username": "", "clientIp": ip, "filename": name, "displayUrl": "https://x/debrid/playback/x",
+            "id": name, "transport": "proxy", "username": USERS.get(ip, ""), "clientIp": ip, "filename": name, "displayUrl": "https://x/debrid/playback/x",
             "size": int(served * GB * 1.2), "bytesServed": int(served * GB), "requests": 2 + minutes // 12,
             "startedAt": int((now - (ago + minutes) * 60) * 1000), "endedAt": int((now - ago * 60) * 1000), "endReason": reason,
         } for name, ip, reason, ago, minutes, served in ENDED]}
     if path.startswith("/dashboard/streams/bandwidth"):
         day = 86400000
         today = int(now * 1000) // day * day
-        series = [{"bucketMs": today - (30 - i) * day, "bytes": int((34 + 22 * math.sin(i / 2.3) + 15 * math.sin(i * 1.7)) * GB)} for i in range(31)]
+        series = [{"bucketMs": today - (30 - i) * day, "bytes": day_bytes(i)} for i in range(31)]
         return {"total": sum(b["bytes"] for b in series), "series": series}
     if path.startswith("/dashboard/analytics/addons"):
         return {"addons": [{"presetId": n, "requests": r, "errors": e, "errorRate": p, "avgLatencyMs": ms} for n, r, e, p, ms in ADDONS]}
@@ -86,6 +106,35 @@ def torbox(path):
         return ([{"download_state": "cached", "download_finished": True}] * 23 + [{"download_state": "downloading", "download_finished": False}] * 2
                 + [{"download_state": "expired", "download_finished": True}])
     raise ValueError(path)
+
+
+TAB_TORRENTS = [
+    # name, state, finished, size GB, files, hours ago, cached, private
+    ("Big.Buck.Bunny.2008.2160p.BluRay.REMUX.HEVC", "cached", True, 38, 1, 3, True, False),
+    ("Sintel.2010.1080p.BluRay.x264", "cached", True, 9, 2, 20, True, False),
+    ("Tears.of.Steel.2012.1080p.WEB-DL", "uploading", True, 6, 1, 30, True, True),
+    ("Cosmos.Laundromat.2015.1080p.WEB-DL", "downloading", False, 4, 3, 1, False, False),
+    ("Elephants.Dream.2006.1080p.BluRay", "expired", True, 3, 1, 900, False, False),
+    ("Spring.2019.2160p.WEB-DL", "stalled (no seeds)", False, 11, 1, 70, False, True),
+]
+
+
+def torbox_tab(path):
+    """The TorBox tab's reads: the same account as torbox(), with named torrents and an empty queue."""
+    if path == "/torrents/mylist":
+        now = time.time()
+        stamp = lambda h: time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now - h * 3600))
+        out = []
+        for i, (name, state, done, size, files, ago, cached, private) in enumerate(TAB_TORRENTS):
+            out.append({"id": 1000 + i, "name": name, "hash": f"{i:040x}", "download_state": state, "download_finished": done,
+                        "size": size * GB, "progress": 1.0 if done else 0.42, "cached": cached, "private": private,
+                        "created_at": stamp(ago), "cached_at": stamp(ago) if cached else None,
+                        "download_speed": 0 if done else 3_100_000, "seeds": None if done else 12, "peers": None if done else 30, "eta": None if done else 1500,
+                        "files": [{"id": j, "name": f"{name}.part{j + 1}.mkv" if files > 1 else f"{name}.mkv", "size": size * GB / files} for j in range(files)]})
+        return out
+    if path == "/queued/getqueued":
+        return []
+    return torbox(path)
 
 
 def torbox_status():

@@ -107,6 +107,7 @@ th.num { font-family: var(--sans); }
 .empty { color: var(--muted); padding: 10px 0 2px; }
 .fname { overflow-wrap: anywhere; max-width: 54ch; }
 .who { display: grid; grid-template-columns: 20px auto; column-gap: 9px; align-items: center; justify-content: start; }
+.who.noflag { grid-template-columns: minmax(0, 1fr); }
 .who .flag img { display: block; border-radius: 2px; }
 .who .ip { font-family: var(--mono); font-size: 13.5px; white-space: nowrap; }
 
@@ -122,6 +123,20 @@ th.num { font-family: var(--sans); }
 #chart svg, #daily svg { display: block; width: 100%; touch-action: pan-y; }
 #chart text, #daily text { font: 12px var(--sans); fill: var(--faint); }
 #chart text.end { fill: var(--text); font: 500 12px var(--mono); }
+.legend { display: flex; flex-wrap: wrap; gap: 4px 16px; color: var(--muted); font-size: 13px; }
+.legend i { display: inline-block; width: 10px; height: 10px; border-radius: 2px; vertical-align: -1px; margin-right: 6px; }
+.dnav { display: inline-flex; align-items: center; gap: 8px; }
+.dnav button { font: 500 15px/1.3 var(--sans); color: var(--text); background: var(--raise); border: 1px solid #33404f; border-radius: 5px; padding: 1px 10px; cursor: pointer; }
+.dnav button:disabled { opacity: .45; cursor: default; }
+.dnav button:focus-visible { outline: 2px solid var(--down); outline-offset: 1px; }
+.sbar { display: flex; height: 6px; border-radius: 3px; overflow: hidden; margin: 6px 0; background: var(--line); }
+.sbar:empty { display: none; }
+.sbar i { display: block; height: 100%; }
+.slist { list-style: none; margin: 0; padding: 0; display: grid; gap: 1px; font-size: 13px; color: var(--muted); }
+.slist li { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.slist li span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.slist li i { width: 8px; height: 8px; border-radius: 2px; flex: none; }
+.slist li b { margin-left: auto; font: 500 13px var(--mono); color: var(--text); white-space: nowrap; }
 .tip { position: absolute; top: 8px; pointer-events: none; background: #05080c; border: 1px solid #33404f; border-radius: 5px; padding: 6px 9px; font-size: 13px; white-space: nowrap; display: none; }
 .tip div { display: flex; justify-content: space-between; gap: 14px; }
 .tip b { font: 500 13px var(--mono); }
@@ -208,12 +223,75 @@ th.num { font-family: var(--sans); }
   .events li { grid-template-columns: 48px 14px minmax(0, 1fr); }
 }
 .events span { overflow-wrap: anywhere; }
+
+/* Live | TorBox switch, only when the server has a TorBox key. The live data keeps updating underneath. */
+.tabs { display: inline-flex; border: 1px solid #33404f; border-radius: 6px; overflow: hidden; }
+.tabs[hidden] { display: none; }
+.tabs button { font: 600 13px var(--sans); letter-spacing: .04em; color: var(--muted); background: var(--raise); border: 0; padding: 6px 14px; cursor: pointer; }
+.tabs button[aria-selected="true"] { color: var(--text); background: #23344a; box-shadow: inset 0 -2px 0 var(--down); }
+.tabs button:focus-visible { outline: 2px solid var(--down); outline-offset: -2px; }
+body.tb .page > :not(.hdr):not(#tbView) { display: none !important; }
+body:not(.tb) #tbView { display: none; }
+body.tb .hdr .right .clock { display: none; }
+#tbView { display: grid; gap: 14px; }
+#tbView [hidden] { display: none !important; }
+.tb-strip { grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)) !important; }
+.tb-strip b.tb-date { font-size: 17px; line-height: 1.8; white-space: nowrap; }
+.tb-strip .cell:has(.tb-date) { grid-column: span 2; }
+.tb-tools input { font: 15px var(--sans); color: var(--text); background: var(--raise); border: 1px solid #33404f; border-radius: 6px; padding: 9px 11px; }
+.tb-tools input:focus-visible, .tb-tools select:focus-visible, .chip:focus-visible, .mini:focus-visible { outline: 2px solid var(--down); outline-offset: 1px; }
+.tb-err { color: var(--crit); font-size: 13.5px; }
+.tb-msg { color: var(--good); font-size: 13.5px; }
+.tb-err:empty, .tb-msg:empty { display: none; }
+.tb-note { color: var(--muted); font-size: 13.5px; margin: 0; }
+.tb-tools { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.tb-tools input { flex: 1 1 240px; width: auto; }
+/* Search, sort and the buttons beside them share one height. */
+.tb-tools > input, .tb-tools > select, .tb-tools > .btn { height: 38px; box-sizing: border-box; }
+.tb-tools > .btn { display: inline-flex; align-items: center; white-space: nowrap; }
+.chip { font: 500 13px var(--sans); color: var(--text); background: var(--raise); border: 1px solid #33404f; border-radius: 16px; padding: 5px 11px; cursor: pointer; }
+.chip[aria-pressed="true"] { border-color: var(--down); background: #1b2a3c; }
+.chip .n { color: var(--muted); margin-left: 4px; font-family: var(--mono); }
+.tb-list { display: grid; gap: 10px; }
+.tor { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 12px 14px; display: grid; gap: 6px; min-width: 0; }
+.tor .name { font-weight: 600; font-size: 14.5px; overflow-wrap: anywhere; }
+.tor .line { display: flex; flex-wrap: wrap; gap: 4px 6px; align-items: center; }
+.tor .playing { font: 600 11px var(--sans); letter-spacing: .06em; color: var(--up); border: 1px solid var(--up); border-radius: 10px; padding: 0 7px; }
+.tor details summary { color: var(--muted); font-size: 13px; cursor: pointer; }
+.tor .files { list-style: none; margin: 6px 0 0; padding: 0; display: grid; gap: 4px; }
+.tor .files li { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; gap: 10px; align-items: center; font-size: 13px; }
+.tor .files li span { overflow-wrap: anywhere; }
+.tor .files li .sz { font-family: var(--mono); color: var(--muted); white-space: nowrap; }
+.tor a.dl { color: var(--down); font-size: 13px; }
+.mini { font: 500 12.5px var(--sans); color: var(--text); background: #1f2833; border: 1px solid #33404f; border-radius: 5px; padding: 4px 9px; cursor: pointer; }
+.mini.danger { border-color: #7a2c2c; color: #ffb4b4; }
+.mini.go { border-color: #1d6b50; color: #9fe3c6; }
+.mini:disabled { opacity: .55; cursor: default; }
+/* State tags; white text on each passes 4.5:1. */
+.tbt { display: inline-block; font: 600 12px var(--sans); color: #fff; border-radius: 4px; padding: 2px 7px; white-space: nowrap; }
+.tbt.kind { background: #5b6472; } .tbt.priv { background: #6550c8; } .tbt.cache { background: #2f6fca; }
+.tbt.ready { background: #11795a; } .tbt.run { background: #285f9e; } .tbt.warn { background: #9a5b00; }
+.tbt.crit { background: #b42d2d; } .tbt.mute { background: #4a525e; } .tbt.inact { background: #b83a3a; }
+.tor .meta { display: flex; flex-wrap: wrap; gap: 4px 14px; color: var(--muted); font-size: 13px; }
+.tor .meta b { color: var(--text); font-weight: 600; }
+.tor .tmsg { color: var(--muted); font-size: 12.5px; overflow-wrap: anywhere; }
+.tor .acts { display: flex; flex-wrap: wrap; gap: 6px; margin: 8px 0 4px; }
+.tb-tools select, .tb-addform select, .tb-addform textarea, .tb-addform input[type=text] { font: 14px var(--sans); color: var(--text); background: var(--raise); border: 1px solid #33404f; border-radius: 6px; padding: 8px 10px; }
+.tb-addform { display: grid; gap: 10px; }
+.tb-addform label { display: grid; gap: 5px; font-size: 13px; color: var(--muted); }
+.tb-addform textarea { width: 100%; resize: vertical; font-family: var(--mono); font-size: 12.5px; }
+.tb-addform .tb-opts { display: flex; flex-wrap: wrap; gap: 10px 22px; align-items: end; }
+.tb-addform label.chk { display: flex; gap: 7px; align-items: center; color: var(--text); }
+.tb-addform .muted { color: var(--muted); }
+.tb-add { margin-left: auto; background: #11795a; border-color: #11795a; color: #fff; }
+.tb-foot { color: var(--muted); font-size: 13px; }
 </style>
 </head>
 <body>
 <div class="page">
   <header class="hdr">
     <h1>AIOStreams Live Flows</h1>
+    <div class="tabs" role="tablist" aria-label="View" id="tabs" hidden><button type="button" role="tab" id="tabLive" aria-selected="true">Live</button><button type="button" role="tab" id="tabTb" aria-selected="false">TorBox</button></div>
     <span class="tag good" id="fresh">CONNECTING</span>
     <span class="tag" id="demo" hidden>SIMULATED DATA</span>
     <div class="right">
@@ -222,12 +300,48 @@ th.num { font-family: var(--sans); }
     </div>
   </header>
 
+  <section id="tbView" aria-label="TorBox">
+    <section class="strip tb-strip" aria-label="TorBox summary">
+      <div class="cell"><small>Plan</small><b id="tbPlan">–</b></div>
+      <div class="cell"><small id="tbRenewsLbl">Plan renews</small><b id="tbRenews" class="tb-date">–</b></div>
+      <div class="cell"><small>Torrents</small><b id="tbTotal">–</b></div>
+      <div class="cell"><small>Downloading</small><b id="tbDl">–</b></div>
+      <div class="cell"><small>Ready</small><b id="tbReady">–</b></div>
+      <div class="cell"><small>Inactive</small><b id="tbInactive">–</b></div>
+      <div class="cell"><small>Queued</small><b id="tbQueued">–</b></div>
+    </section>
+    <div class="tb-tools">
+      <input type="search" id="tbSearch" placeholder="Search torrents" aria-label="Search torrents">
+      <select id="tbSort" aria-label="Sort"><option value="new">Newest first</option><option value="old">Oldest first</option><option value="name">Name A–Z</option><option value="big">Largest first</option><option value="small">Smallest first</option></select>
+      <button class="btn" type="button" id="tbRefresh">↻ Refresh</button>
+      <button class="btn tb-add" type="button" id="tbAddBtn" aria-expanded="false">Add download</button>
+    </div>
+    <p class="tb-note" id="tbNote" hidden></p>
+    <form class="p tb-addform" id="tbAdd" hidden>
+      <div class="ph"><h2>Add download</h2></div>
+      <label>Magnet link<textarea id="tbMagnet" rows="3" placeholder="magnet:?xt=urn:btih:…"></textarea></label>
+      <label>or a .torrent file<input type="file" id="tbFile" accept=".torrent,application/x-bittorrent"></label>
+      <label>Name <span class="muted">(optional)</span><input type="text" id="tbName" maxlength="300"></label>
+      <div class="tb-opts">
+        <label>Seeding <select id="tbSeed"><option value="1">Auto (your TorBox setting)</option><option value="2">Seed</option><option value="3">Don't seed</option></select></label>
+        <label class="chk"><input type="checkbox" id="tbOnlyCached"> Only add if already cached</label>
+        <label class="chk"><input type="checkbox" id="tbQueue"> Add to the queue</label>
+      </div>
+      <div class="tb-tools"><button class="btn" type="submit" id="tbAddGo">Add</button><button class="mini" type="button" id="tbAddCancel">Cancel</button><span class="tb-err" id="tbAddMsg" role="status"></span></div>
+    </form>
+    <div class="tb-tools" id="tbChips"></div>
+    <div class="tb-msg" id="tbMsg" role="status"></div>
+    <div class="tb-err" id="tbApiErr" role="alert"></div>
+    <div class="tb-list" id="tbList"></div>
+    <div class="tb-foot" id="tbFetched"></div>
+  </section>
+
   <section class="strip" aria-label="Summary">
     <div class="cell verdict" id="verdict"><span class="sym" id="vsym">…</span><div><strong id="vtext">Waiting for the first reading</strong><span class="sub" id="vsub"></span></div></div>
     <div class="cell"><small>Viewers now</small><b id="sViewers">–</b></div>
     <div class="cell"><small>Outgoing bandwidth</small><b><span id="sOut">–</span><em>Mbit/s</em></b></div>
     <div class="cell"><small>Waiting</small><b id="sWaiting">–</b></div>
-    <div class="cell"><small>Total traffic (last 30 days)</small><b><span id="sMonth">–</span><em>GB</em></b></div>
+    <div class="cell"><small>Total traffic (last 30 days)</small><b><span id="sMonth">–</span><em>GB</em></b><div class="sbar" id="sSplitBar"></div><ul class="slist" id="sSplit"></ul></div>
   </section>
 
   <section class="server" id="server" aria-label="Server usage" hidden></section>
@@ -259,8 +373,9 @@ th.num { font-family: var(--sans); }
       <div id="chart"><svg id="svg" role="img" aria-label="Line chart of the outgoing bandwidth over the last 15 minutes."></svg><div class="tip" id="tip"></div></div>
     </section>
     <section class="p" aria-label="Daily traffic">
-      <div class="ph"><h2>Traffic per day</h2><span id="dailyTotal">Last 30 days</span></div>
-      <div id="daily"><svg id="dsvg" role="img" aria-label="Bar chart of data served per day over the last 30 days."></svg><div class="tip" id="dtip"></div></div>
+      <div class="ph"><h2>Traffic per day</h2><span class="dnav"><button type="button" id="dPrev" aria-label="Previous 30 days">‹</button><span id="dailyTotal">Last 30 days</span><button type="button" id="dNext" aria-label="Next 30 days" disabled>›</button></span></div>
+      <div class="legend" id="dLegend"></div>
+      <div id="daily"><svg id="dsvg" role="img" aria-label="Bar chart of data served per day, 30 days at a time, split by source."></svg><div class="tip" id="dtip"></div></div>
     </section>
   </div>
 
@@ -311,6 +426,11 @@ function dur(ms) {
   const m = Math.max(0, Math.floor(ms / 60000));
   return m < 60 ? m + " min" : Math.floor(m / 60) + " h " + pad(m % 60) + " min";
 }
+// Flag, IP and username. Without a flag the flag column goes, so the IP lines up with the "Viewer" heading. ip and user come escaped.
+function whoCell(flag, ip, user) {
+  return flag ? `<div class="who"><span class="flag">${flag}</span><span class="ip">${ip}</span><span></span><span class="sub">${user}</span></div>`
+    : `<div class="who noflag"><span class="ip">${ip}</span><span class="sub">${user}</span></div>`;
+}
 function flag(cc) {
   return !anon && cc ? `<img src="flags/${esc(cc)}.svg" alt="${esc(cc.toUpperCase())}" title="${esc(cc.toUpperCase())}" width="20" height="15">` : "";
 }
@@ -355,10 +475,10 @@ function renderTorbox(t, tb) {
   const svc = !t.status ? ["", "Unknown"] : tb.issues.some(i => i.status === "downtime") ? ["crit", "Down"] : tb.issues.length ? ["warn", tb.issues.every(i => i.status === "maintenance") ? "Maintenance" : "Degraded"] : ["", "Operational"];
   const ends = tb.exp && !isNaN(tb.exp) ? tbDay(tb.exp) + (tb.days >= 0 ? ` (${Math.floor(tb.days)} days)` : "") : "–";
   $("tbx").innerHTML =
-    cell("Service", svc[1], svc[0]) +
-    cell("API key", t.error ? (t.error.startsWith("TorBox refused") ? "Refused" : "No answer") : "Works", t.error ? "crit" : "") +
     cell("Plan", t.account ? t.account.plan || "Unknown" : "–") +
     cell(t.account && t.account.renews ? "Plan renews" : "Plan ends", ends, t.account && t.account.renews ? "" : tb.days !== null && tb.days < 0 ? "crit" : tb.days !== null && tb.days < 7 ? "warn" : "") +
+    cell("Service", svc[1], svc[0]) +
+    cell("API key", t.error ? (t.error.startsWith("TorBox refused") ? "Refused" : "No answer") : "Works", t.error ? "crit" : "") +
     cell("Torrents", n ? n.total : "–") +
     cell("Downloading", n ? n.downloading : "–") +
     cell("Inactive", n ? n.inactive : "–", n && n.inactive ? "warn" : "") +
@@ -440,7 +560,7 @@ function render() {
 
   $("viewers").innerHTML = list.map((v, i) => {
     const pct = v.size ? clamp(100 * v.pos / v.size, 0, 100) : 0, a = ACT[v.activity] || ["warn", "▲", v.activity || "Unknown"];
-    const who = `<div class="who"><span class="flag">${flag(v.country)}</span><span class="ip">${anon ? "Viewer " + (i + 1) : esc(v.ip || "Unknown")}</span><span></span><span class="sub">${anon ? "" : esc(v.user || "")}</span></div>`;
+    const who = whoCell(flag(v.country), anon ? "Viewer " + (i + 1) : esc(v.ip || "Unknown"), anon ? "" : esc(v.user || ""));
     const what = anon ? "Hidden" : `<span class="fname">${esc(v.file || "Unknown file")}</span>`;
     const since = v.started ? dur(Date.now() - v.started) : "";
     return `<tr><td>${who}</td><td>${esc(v.source)}</td><td>${what}<span class="sub">${v.size ? gb(v.size) : "size unknown"}${since ? " · " + since : ""}</span></td>` +
@@ -464,7 +584,7 @@ function render() {
   $("history").innerHTML = hist.map(h => {
     const e = ENDS[h.reason] || ["warn", "▲", h.reason || "Unknown"];
     const ended = h.ended ? new Date(h.ended) : null;
-    const who = `<div class="who"><span class="flag">${flag(h.country)}</span><span class="ip">${anon ? "Viewer" : esc(h.ip || "Unknown")}</span></div>`;
+    const who = whoCell(flag(h.country), anon ? "Viewer" : esc(h.ip || "Unknown"), anon ? "" : esc(h.user || ""));
     return `<tr><td class="num" style="text-align:left">${ended ? pad(ended.getDate()) + "." + pad(ended.getMonth() + 1) + " " + hms(ended).slice(0, 5) : "–"}</td><td>${who}</td><td>${esc(h.source)}</td>` +
       `<td><span class="fname">${anon ? "Hidden" : esc(h.file || "Unknown file")}</span></td><td class="num">${gb(h.served || 0)}</td>` +
       `<td class="num">${h.started && h.ended ? dur(h.ended - h.started) : "–"}</td><td class="num">${esc(h.requests ?? "–")}</td><td>${pill(e)}</td></tr>`;
@@ -514,14 +634,60 @@ function draw() {
   svg.innerHTML = s;
 }
 
+// Traffic per day: 30 UTC days at a time, from the server's own store (/api/daily, kept for good) with AIOStreams' live
+// 30-day figures on top. ‹ › move by 30 days, back to the oldest stored day. Bars are split by source label where the server
+// has the split; the rest of a day is "Not split". Colours follow each label's size over everything stored, so they stay put.
+let dailyOffset = 0, dailyStore = [], dailySplit = {};
+const DAY = 864e5, DCOL = ["#3987e5", "#199e70", "#9a6ee0", "#c9a227", "#d95926"], DGREY = "#4a5566";
+async function loadDaily() {
+  try { const r = await fetch("api/daily", { cache: "no-store" }); if (r.ok) { const j = await r.json(); dailyStore = j.days || []; dailySplit = j.split || {}; } } catch (e) {}
+  drawDaily();
+}
+// Labels by size; past five, the smallest go together as "Other sources".
+function dailyLabels() {
+  const size = new Map();
+  for (const by of Object.values(dailySplit)) for (const [k, b] of Object.entries(by)) size.set(k, (size.get(k) || 0) + b);
+  const order = [...size.keys()].sort((a, b) => size.get(b) - size.get(a));
+  const keep = order.length > 5 ? order.slice(0, 4) : order;
+  const parts = keep.map((k, i) => ({ name: k, keys: [k], color: DCOL[i] }));
+  if (order.length > 5) parts.push({ name: "Other sources", keys: order.slice(4), color: DCOL[4] });
+  return [...parts, { name: "Not split", keys: [], color: DGREY }];
+}
+// One day's parts, in bytes. The split counts a stream on the day it started and the total by the hour it was served, so they
+// differ a little: a gap under 3 % is spread over the sources rather than drawn as "Not split".
+function dayParts(t, total, labels) {
+  const by = dailySplit[t] || {}, known = labels.slice(0, -1).map(l => l.keys.reduce((a, k) => a + Math.max(0, by[k] || 0), 0));
+  const sum = known.reduce((a, b) => a + b, 0), all = Math.max(total, sum);
+  if (!sum) return [...known.map(() => 0), all];
+  const rest = all - sum;
+  return rest > 0.03 * all ? [...known, rest] : [...known.map(b => b * all / sum), 0];
+}
+function dailyWindow(offset, labels) {
+  const m = new Map(dailyStore), bw = S && S.stats && S.stats.bandwidth;
+  for (const [t, b] of (bw && bw.days) || []) if (t % DAY === 0 && (b || 0) > (m.get(t) || 0)) m.set(t, b);
+  const end = Math.floor(Date.now() / DAY) * DAY - offset * 30 * DAY;
+  const days = Array.from({ length: 30 }, (_, i) => { const t = end - (29 - i) * DAY, parts = dayParts(t, m.get(t) || 0, labels); return [t, parts.reduce((a, b) => a + b, 0), parts]; });
+  const oldest = m.size ? Math.min(...m.keys()) : end;
+  return { days, hasOlder: oldest < days[0][0], any: days.some(d => d[1] > 0) };
+}
 function drawDaily() {
-  const box = $("daily"), svg = $("dsvg"), bw = S && S.stats && S.stats.bandwidth, tip = $("dtip");
-  const days = (bw && bw.days) || [];
+  const box = $("daily"), svg = $("dsvg"), tip = $("dtip"), labels = dailyLabels();
+  const { days, hasOlder, any } = dailyWindow(dailyOffset, labels);
   const W = Math.max(280, box.clientWidth), H = 260, L = 50, R = 8, T = 10, B = 22;
   svg.setAttribute("viewBox", `0 0 ${W} ${H}`); svg.setAttribute("height", H);
-  const GBS = b => (b || 0) / 2 ** 30;
-  if (bw) $("dailyTotal").textContent = "Last 30 days · " + Math.round(GBS(bw.total)) + " GB";
-  if (!days.length) { svg.innerHTML = `<text x="${L}" y="${H / 2}">No traffic data yet</text>`; tip.style.display = "none"; return; }
+  const GBS = b => (b || 0) / 2 ** 30, bw = S && S.stats && S.stats.bandwidth;
+  const label = t => { const d = new Date(t); return pad(d.getDate()) + "." + pad(d.getMonth() + 1); };
+  const sums = labels.map((_, k) => days.reduce((a, d) => a + d[2][k], 0)), total = days.reduce((a, d) => a + d[1], 0);
+  $("dailyTotal").textContent = dailyOffset ? label(days[0][0]) + " – " + label(days[29][0]) + " · " + Math.round(GBS(total)) + " GB"
+    : "Last 30 days · " + Math.round(GBS(bw ? bw.total : total)) + " GB";
+  $("dLegend").innerHTML = labels.map((l, k) => sums[k] >= 2 ** 29 ? `<span><i style="background:${l.color}"></i>${esc(l.name)} ${Math.round(GBS(sums[k]))} GB</span>` : "").join("");
+  // Under "Total traffic (last 30 days)": the same split for the latest 30 days, whichever window the chart shows.
+  const last = dailyOffset ? dailyWindow(0, labels).days : days, lsum = labels.map((_, k) => last.reduce((a, d) => a + d[2][k], 0));
+  const lall = lsum.reduce((a, b) => a + b, 0), split = lsum.some((b, k) => k < labels.length - 1 && b > 0);
+  $("sSplitBar").innerHTML = split ? labels.map((l, k) => lsum[k] > 0 ? `<i style="width:${(100 * lsum[k] / lall).toFixed(2)}%;background:${l.color}"></i>` : "").join("") : "";
+  $("sSplit").innerHTML = split ? labels.map((l, k) => lsum[k] >= 2 ** 29 ? `<li><i style="background:${l.color}"></i><span>${esc(l.name)}</span><b>${Math.round(GBS(lsum[k]))}</b></li>` : "").join("") : "";
+  $("dPrev").disabled = !hasOlder; $("dNext").disabled = dailyOffset === 0;
+  if (!any) { svg.innerHTML = `<text x="${L}" y="${H / 2}">No traffic data for these days</text>`; tip.style.display = "none"; return; }
   const peak = Math.max(1, ...days.map(d => GBS(d[1])));
   const step = [1, 2, 5, 10, 20, 50, 100, 200, 500, 1000].find(x => peak / x <= 4) || 2000;
   const ymax = Math.ceil(peak / step) * step, slot = (W - L - R) / days.length, bar = Math.max(2, Math.min(slot - 2, 16));
@@ -529,15 +695,27 @@ function drawDaily() {
   let s = "";
   for (let g = 0; g <= ymax; g += step) s += `<line x1="${L}" x2="${W - R}" y1="${y(g)}" y2="${y(g)}" stroke="#222b37"/><text x="${L - 6}" y="${y(g) + 4}" text-anchor="end">${g} GB</text>`;
   days.forEach((d, i) => {
-    const v = GBS(d[1]), x = L + slot * i + (slot - bar) / 2;
-    if (v > 0) { const h = Math.max(2, y(0) - y(v)), r = Math.min(4, bar / 2, h); s += `<path d="M${x} ${y(0)}V${y(0) - h + r}Q${x} ${y(0) - h} ${x + r} ${y(0) - h}H${x + bar - r}Q${x + bar} ${y(0) - h} ${x + bar} ${y(0) - h + r}V${y(0)}Z" fill="${dailyHover === i ? "#6aa6ee" : "#3987e5"}"/>`; }
+    if (!(d[1] > 0)) return;
+    const x = L + slot * i + (slot - bar) / 2, h = Math.max(2, y(0) - y(GBS(d[1]))), r = Math.min(4, bar / 2, h), top = y(0) - h;
+    const op = dailyHover !== null && dailyHover !== i ? ` opacity=".55"` : "";
+    // Each bar is clipped to one rounded shape, so the stacked parts share its rounded top.
+    s += `<clipPath id="dc${i}"><path d="M${x} ${y(0)}V${top + r}Q${x} ${top} ${x + r} ${top}H${x + bar - r}Q${x + bar} ${top} ${x + bar} ${top + r}V${y(0)}Z"/></clipPath><g clip-path="url(#dc${i})"${op}>`;
+    let acc = 0;
+    d[2].forEach((b, k) => {
+      if (!(b > 0)) return;
+      const y1 = y(0) - h * (acc + b) / d[1], y0 = y(0) - h * acc / d[1];
+      s += `<rect x="${x}" y="${y1}" width="${bar}" height="${Math.max(0, y0 - y1)}" fill="${labels[k].color}"/>`;
+      acc += b;
+    });
+    s += `</g>`;
   });
-  const label = t => { const d = new Date(t); return pad(d.getDate()) + "." + pad(d.getMonth() + 1); };
   [[0, "start"], [days.length - 1, "end"]].forEach(([i, a]) => { s += `<text x="${a === "start" ? L : W - R}" y="${H - 5}" text-anchor="${a}">${label(days[i][0])}</text>`; });
   svg.innerHTML = s;
   if (dailyHover !== null && days[dailyHover]) {
     const d = days[dailyHover];
-    tip.innerHTML = `<div style="color:var(--muted)">${label(d[0])}</div><div><span>Served</span><b>${GBS(d[1]).toFixed(1)} GB</b></div>`;
+    tip.innerHTML = `<div style="color:var(--muted)">${label(d[0])}</div>` +
+      labels.map((l, k) => d[2][k] > 0 ? `<div><span><i style="display:inline-block;width:8px;height:8px;border-radius:2px;margin-right:6px;background:${l.color}"></i>${esc(l.name)}</span><b>${GBS(d[2][k]).toFixed(1)} GB</b></div>` : "").join("") +
+      `<div><span>Total</span><b>${GBS(d[1]).toFixed(1)} GB</b></div>`;
     tip.style.display = "block";
     const px = L + slot * dailyHover + slot / 2;
     tip.style.left = (px + tip.offsetWidth + 14 > W ? px - tip.offsetWidth - 10 : px + 10) + "px";
@@ -550,6 +728,7 @@ async function refresh() {
     if (!r.ok) throw new Error(r.status);
     S = await r.json();
     failed = 0;
+    tbAvailable(!!S.torbox_tab);
   } catch (e) { failed++; }
   render();
 }
@@ -561,12 +740,13 @@ $("svg").addEventListener("pointermove", ev => {
 });
 $("svg").addEventListener("pointerleave", () => { hover = null; draw(); });
 $("dsvg").addEventListener("pointermove", ev => {
-  const b = $("dsvg").getBoundingClientRect(), n = (S && S.stats && S.stats.bandwidth && S.stats.bandwidth.days.length) || 0;
-  if (!n) return;
+  const b = $("dsvg").getBoundingClientRect(), n = 30;
   dailyHover = clamp(Math.floor((ev.clientX - b.left - 50) / ((b.width - 58) / n)), 0, n - 1);
   drawDaily();
 });
 $("dsvg").addEventListener("pointerleave", () => { dailyHover = null; drawDaily(); });
+$("dPrev").addEventListener("click", () => { dailyOffset++; dailyHover = null; drawDaily(); });
+$("dNext").addEventListener("click", () => { dailyOffset = Math.max(0, dailyOffset - 1); dailyHover = null; drawDaily(); });
 $("anon").addEventListener("click", () => {
   anon = !anon;
   $("anon").setAttribute("aria-pressed", String(anon));
@@ -574,8 +754,194 @@ $("anon").addEventListener("click", () => {
   render();
 });
 window.addEventListener("resize", () => { draw(); drawDaily(); });
+
+// ----- TorBox tab: only when the server has a TorBox key (and FLOWS_HIDE_VIEWERS is off). Buttons only when it allows them:
+// with FLOWS_PASSWORD set, since they change the TorBox account. -----
+const TB = { data: null, filter: "all", timer: null, open: new Set(), shown: false };
+const tbSize = b => b == null ? "–" : b >= 2 ** 30 ? (b / 2 ** 30).toFixed(1) + " GB" : (b / 2 ** 20).toFixed(0) + " MB";
+const tbSpeed = b => b ? (b * 8 / 1e6).toFixed(1) + " Mbit/s" : "";
+const tbCap = s => s ? s.charAt(0).toUpperCase() + s.slice(1) : s;
+function tbKind(t) {
+  const st = (t.state || "").toLowerCase();
+  if (st.includes("error") || st.includes("failed")) return ["crit", tbCap(t.state)];
+  // As on torbox.app: expired and stalled torrents are "Inactive", with the state as the reason.
+  if (st === "expired" || st.includes("stalled")) return ["inact", "Inactive"];
+  if (st.includes("paused")) return ["mute", "Paused"];
+  if (t.finished || t.present || st.includes("completed") || st.includes("cached") || st.includes("uploading") || st.includes("seeding")) return ["ready", "Download Ready"];
+  return ["run", tbCap(t.state) || "Downloading"];
+}
+const tbGroup = t => { const k = tbKind(t)[0]; return k === "crit" || k === "warn" ? "problem" : k === "inact" ? "inactive" : k === "ready" ? "ready" : k === "mute" ? "paused" : "downloading"; };
+function tbAgo(iso) {
+  const t = Date.parse(iso); if (isNaN(t)) return "";
+  const s = Math.max(0, (Date.now() - t) / 1000);
+  for (const [n, u] of [[31536000, "year"], [2592000, "month"], [604800, "week"], [86400, "day"], [3600, "hour"], [60, "minute"]]) if (s >= n) { const v = Math.floor(s / n); return `${v} ${u}${v > 1 ? "s" : ""} ago`; }
+  return "just now";
+}
+const tbSizeTb = b => b == null ? "–" : b >= 1e9 ? Math.round(b / 1e9) + "GB" : b >= 1e6 ? Math.round(b / 1e6) + "MB" : Math.max(1, Math.round(b / 1e3)) + "KB";
+const tbEta = s => !s || s <= 0 || s > 8640000 ? "" : s >= 3600 ? Math.floor(s / 3600) + " h " + Math.round(s % 3600 / 60) + " min" : Math.max(1, Math.round(s / 60)) + " min";
+const tbSorts = { new: (a, b) => String(b.created || "").localeCompare(String(a.created || "")), old: (a, b) => String(a.created || "").localeCompare(String(b.created || "")),
+  name: (a, b) => String(a.name || "").localeCompare(String(b.name || ""), undefined, { sensitivity: "base", numeric: true }), big: (a, b) => (b.size || 0) - (a.size || 0), small: (a, b) => (a.size || 0) - (b.size || 0) };
+const tbFind = id => ((TB.data || {}).torrents || []).find(x => String(x.id) === String(id));
+async function tbPost(body) {
+  const r = await fetch("api/torbox/action", { method: "POST", headers: { "Content-Type": "application/json", "X-Live-Flows": "1" }, body: JSON.stringify(body) });
+  let j = {}; try { j = await r.json(); } catch (e) {}
+  if (!r.ok) throw new Error(j.error || "Didn't work");
+  return j;
+}
+function tbSay(text, bad) { $("tbMsg").textContent = bad ? "" : text; $("tbApiErr").textContent = bad ? text : ""; clearTimeout(TB.sayT); TB.sayT = setTimeout(() => { $("tbMsg").textContent = ""; }, 8000); }
+function setTab(tb) {
+  if (tb && !TB.shown) tb = false;
+  document.body.classList.toggle("tb", tb);
+  $("tabLive").setAttribute("aria-selected", String(!tb)); $("tabTb").setAttribute("aria-selected", String(tb));
+  if (location.hash !== (tb ? "#torbox" : "")) history.replaceState(null, "", tb ? "#torbox" : location.pathname);
+  clearTimeout(TB.timer);
+  if (tb) tbLoad();
+}
+// Called on every refresh with the server's word on whether there is a tab.
+function tbAvailable(on) {
+  if (on === TB.shown) return;
+  TB.shown = on; $("tabs").hidden = !on;
+  if (on && location.hash === "#torbox") setTab(true);
+  if (!on && document.body.classList.contains("tb")) setTab(false);
+}
+async function tbLoad() {
+  clearTimeout(TB.timer);
+  try {
+    const r = await fetch("api/torbox/state", { cache: "no-store" });
+    TB.data = await r.json();
+    $("tbApiErr").textContent = TB.data.error || "";
+  } catch (e) { $("tbApiErr").textContent = "This page can't reach its server."; }
+  tbRender();
+  if (document.body.classList.contains("tb") && !document.hidden) TB.timer = setTimeout(tbLoad, 30000);
+}
+const tbFiles = t => t.files.map(f => `<li><span>${esc(f.name)}</span><span class="sz">${tbSize(f.size)}</span>${TB.data.controls ? `<span><button class="mini" type="button" data-link="${esc(t.id)}" data-file="${esc(f.id)}">Get link</button></span>` : "<span></span>"}</li>`).join("");
+function tbRender() {
+  const d = TB.data; if (!d) return;
+  const ctl = !!d.controls, all = d.torrents || [], q = $("tbSearch").value.trim().toLowerCase();
+  const count = g => all.filter(t => tbGroup(t) === g).length;
+  $("tbAddBtn").hidden = !ctl; if (!ctl) $("tbAdd").hidden = true;
+  $("tbNote").hidden = ctl;
+  $("tbNote").textContent = d.demo ? "Simulated torrents. The buttons are off in the demo." : "Read only. Set FLOWS_PASSWORD to turn on the buttons: they change your TorBox account.";
+  // Plan: "renews" while subscribed, otherwise "ends"; amber under 7 days left, red once it has ended.
+  const acc = d.account, exp = acc && acc.expires ? new Date(acc.expires) : null, left = exp && !isNaN(exp) ? Math.round((exp - Date.now()) / 864e5) : null;
+  $("tbPlan").textContent = acc && acc.plan ? acc.plan : "–";
+  $("tbRenewsLbl").textContent = acc && !acc.renews ? (left !== null && left < 0 ? "Plan ended" : "Plan ends") : "Plan renews";
+  $("tbRenews").textContent = left === null ? "–" : exp.toLocaleString("en-GB", { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" }) + (left >= 0 ? ` (${left} day${left === 1 ? "" : "s"})` : "");
+  $("tbRenews").style.color = acc && !acc.renews && left !== null ? (left < 0 ? "var(--crit)" : left < 7 ? "var(--warn)" : "") : "";
+  $("tbTotal").textContent = all.length; $("tbDl").textContent = count("downloading"); $("tbReady").textContent = count("ready"); $("tbInactive").textContent = count("inactive");
+  $("tbQueued").textContent = (d.queued || []).length;
+  const chips = [["all", "All", all.length], ["playing", "Playing now", all.filter(t => t.playing).length], ["downloading", "Downloading", count("downloading")], ["ready", "Ready", count("ready")], ["inactive", "Inactive", count("inactive")], ["problem", "Problems", count("problem")], ["paused", "Paused", count("paused")]];
+  $("tbChips").innerHTML = chips.filter(c => c[0] === "all" || c[2]).map(c => `<button class="chip" type="button" data-tbf="${c[0]}" aria-pressed="${TB.filter === c[0]}">${c[1]}<span class="n">${c[2]}</span></button>`).join("");
+  const list = all.filter(t => (TB.filter === "all" || (TB.filter === "playing" ? t.playing : tbGroup(t) === TB.filter)) && (!q || String(t.name).toLowerCase().includes(q)))
+    .sort(tbSorts[$("tbSort").value] || tbSorts.new);
+  const queued = (TB.filter === "all" && !q ? d.queued || [] : []).map(x => `<article class="tor"><div class="name">${esc(x.name || "Queued item")}</div>
+      <div class="line"><span class="tbt kind">Torrent</span><span class="tbt warn">Queued</span></div>
+      <div class="meta"><span>Added <b>${tbAgo(x.created)}</b></span></div>
+      ${ctl ? `<div class="acts"><button class="mini go" type="button" data-act="queue_start" data-id="${esc(x.id)}" data-name="${esc(x.name)}">Start now</button><button class="mini danger" type="button" data-act="queue_delete" data-id="${esc(x.id)}" data-name="${esc(x.name)}">Remove from queue</button></div>` : ""}</article>`);
+  $("tbList").innerHTML = queued.concat(list.map(t => {
+    // Finished torrents can report 98-99 %: no percentage or bar once TorBox calls them ready.
+    const k = tbKind(t), ready = k[0] === "ready", pct = t.progress == null || ready ? null : Math.round(t.progress * 100);
+    // File lists are built only for open torrents: hundreds of torrents would otherwise rebuild thousands of rows every 30 s.
+    const open = TB.open.has(String(t.id)), files = open ? tbFiles(t) : "", id = esc(t.id), nm = esc(t.name);
+    const acts = [
+      ctl && ready ? `<span><button class="mini go" type="button" data-link="${id}" data-file="${t.files_total > 1 ? "zip" : esc((t.files[0] || {}).id ?? "zip")}">${t.files_total > 1 ? "Download all (zip)" : "Download"}</button></span>` : "",
+      t.magnet ? `<button class="mini" type="button" data-copy="${id}">Copy magnet</button>` : "",
+      ctl ? `<button class="mini" type="button" data-act="reannounce" data-id="${id}" data-name="${nm}">Reannounce</button>` : "",
+      ctl && !ready ? `<button class="mini" type="button" data-act="resume" data-id="${id}" data-name="${nm}">Resume</button>` : "",
+      ctl ? `<button class="mini" type="button" data-act="rename" data-id="${id}" data-name="${nm}">Rename</button>` : "",
+      ctl ? `<button class="mini danger" type="button" data-act="delete" data-id="${id}" data-name="${nm}">Delete</button>` : ""].join("");
+    return `<article class="tor"><div class="name">${nm}</div>
+      <div class="line">${t.playing ? `<span class="playing">PLAYING NOW</span>` : ""}<span class="tbt kind">Torrent</span>${t.private ? `<span class="tbt priv">Private</span>` : ""}${t.cached ? `<span class="tbt cache">Cached</span>` : ""}<span class="tbt ${k[0]}">${esc(k[1])}</span></div>
+      <div class="meta"><span>Added <b>${tbAgo(t.created)}</b></span>${t.cached && t.cached_at ? `<span>Cached <b>${tbAgo(t.cached_at)}</b></span>` : ""}<span><b>${tbSizeTb(t.size)}</b> Total Size</span>${k[0] === "inact" ? `<span>Reason <b>${esc(tbCap(t.state))}</b></span>` : ""}
+        ${pct != null && pct < 100 ? `<span><b>${pct}%</b></span>` : ""}${t.down ? `<span>↓ <b>${tbSpeed(t.down)}</b></span>` : ""}${t.up ? `<span>↑ <b>${tbSpeed(t.up)}</b></span>` : ""}
+        ${!ready && t.seeds != null ? `<span>Seeds <b>${esc(t.seeds)}</b>${t.peers != null ? ` · Peers <b>${esc(t.peers)}</b>` : ""}</span>` : ""}${!ready && tbEta(t.eta) ? `<span>ETA <b>${tbEta(t.eta)}</b></span>` : ""}</div>
+      ${pct != null && pct < 100 ? `<div class="bar"><i style="width:${pct}%"></i></div>` : ""}
+      ${!ready && t.tracker_message ? `<div class="tmsg">Tracker: ${esc(t.tracker_message)}</div>` : ""}
+      <details data-id="${id}" ${open ? "open" : ""}><summary>${t.files_total ? `${t.files_total} file${t.files_total > 1 ? "s" : ""}${t.files_total > t.files.length ? ", first " + t.files.length + " shown" : ""}` : "Details"}${acts ? " · actions" : ""}</summary>
+        ${acts ? `<div class="acts">${acts}</div>` : ""}<ul class="files">${files}</ul></details>
+    </article>`;
+  })).join("") || `<div class="empty">No torrents match.</div>`;
+  $("tbFetched").textContent = "From TorBox at " + new Date(d.fetched * 1000).toTimeString().slice(0, 5) + ", refreshed every 30 s";
+}
+$("tabLive").onclick = () => setTab(false);
+$("tabTb").onclick = () => setTab(true);
+$("tbSearch").addEventListener("input", tbRender);
+$("tbSort").addEventListener("change", tbRender);
+$("tbRefresh").onclick = () => { tbSay("Refreshing…"); tbLoad(); };
+async function tbAct(btn) {
+  const op = btn.dataset.act, id = btn.dataset.id, name = btn.dataset.name || "this item", t = tbFind(id);
+  const body = { op, id, name };
+  if (op === "delete") {
+    let msg = `Delete "${name}" from TorBox?\n\nIt is removed from your account permanently.`;
+    if (t && t.playing) msg += "\n\nSomeone is watching it RIGHT NOW: their stream stops.";
+    if (!window.confirm(msg)) return;
+  } else if (op === "queue_delete") {
+    if (!window.confirm(`Remove "${name}" from the queue?`)) return;
+  } else if (op === "rename") {
+    const n = window.prompt("New name:", t ? t.name : name);
+    if (n == null || !n.trim() || n.trim() === (t && t.name)) return;
+    body.new_name = n.trim(); body.tags = t ? t.tags : [];
+  }
+  const label = btn.textContent; btn.disabled = true; btn.textContent = "Working…";
+  try { const j = await tbPost(body); tbSay(j.detail || "Done"); await tbLoad(); }
+  catch (e) { tbSay(e.message, true); btn.disabled = false; btn.textContent = label; }
+}
+$("tbAddBtn").onclick = () => { const f = $("tbAdd"); f.hidden = !f.hidden; $("tbAddBtn").setAttribute("aria-expanded", String(!f.hidden)); if (!f.hidden) $("tbMagnet").focus(); };
+$("tbAddCancel").onclick = () => { $("tbAdd").hidden = true; $("tbAddBtn").setAttribute("aria-expanded", "false"); };
+$("tbAdd").addEventListener("submit", async ev => {
+  ev.preventDefault();
+  const magnet = $("tbMagnet").value.trim(), fileEl = $("tbFile").files[0], msg = $("tbAddMsg");
+  if (!magnet && !fileEl) { msg.textContent = "Paste a magnet link or choose a .torrent file."; return; }
+  if (magnet && fileEl) { msg.textContent = "Use one: a magnet link or a file, not both."; return; }
+  const body = { op: "add", magnet: magnet || null, new_name: $("tbName").value.trim() || null, seed: Number($("tbSeed").value), only_cached: $("tbOnlyCached").checked, as_queued: $("tbQueue").checked };
+  if (fileEl) {
+    if (fileEl.size > 5 * 2 ** 20) { msg.textContent = "That .torrent file is over 5 MB."; return; }
+    const buf = new Uint8Array(await fileEl.arrayBuffer()); let bin = "";
+    for (let i = 0; i < buf.length; i += 0x8000) bin += String.fromCharCode.apply(null, buf.subarray(i, i + 0x8000));
+    body.file = { name: fileEl.name, data: btoa(bin) };
+  }
+  $("tbAddGo").disabled = true; msg.textContent = "Sending to TorBox…";
+  try {
+    const j = await tbPost(body);
+    msg.textContent = ""; $("tbAdd").reset(); $("tbAdd").hidden = true; $("tbAddBtn").setAttribute("aria-expanded", "false");
+    tbSay(j.detail || "Added"); await tbLoad();
+  } catch (e) { msg.textContent = e.message; }
+  $("tbAddGo").disabled = false;
+});
+document.addEventListener("toggle", ev => {
+  const dEl = ev.target; if (!dEl.matches || !dEl.matches("#tbList details")) return;
+  if (dEl.open) {
+    TB.open.add(dEl.dataset.id);
+    const ul = dEl.querySelector(".files"), t = tbFind(dEl.dataset.id);
+    if (ul && t && !ul.children.length) ul.innerHTML = tbFiles(t);
+  } else TB.open.delete(dEl.dataset.id);
+}, true);
+document.addEventListener("click", async ev => {
+  const chip = ev.target.closest("[data-tbf]"); if (chip) { TB.filter = chip.dataset.tbf; tbRender(); return; }
+  const cp = ev.target.closest("[data-copy]");
+  if (cp) {
+    const t = tbFind(cp.dataset.copy); if (!t) return;
+    try { await navigator.clipboard.writeText(t.magnet); cp.textContent = "Copied"; }
+    catch (e) { window.prompt("Copy the magnet link:", t.magnet); }
+    return;
+  }
+  const act = ev.target.closest("[data-act]");
+  if (act) return tbAct(act);
+  const b = ev.target.closest("[data-link]"); if (!b) return;
+  const slot = b.parentElement; b.disabled = true; b.textContent = "Asking TorBox…";
+  try {
+    const r = await fetch(`api/torbox/link?t=${encodeURIComponent(b.dataset.link)}&f=${encodeURIComponent(b.dataset.file)}`, { cache: "no-store" });
+    const j = await r.json();
+    if (!r.ok || !j.url) throw new Error(j.error || "No link");
+    slot.innerHTML = `<a class="dl" href="${esc(j.url)}" target="_blank" rel="noopener noreferrer">Open link</a>`;
+  } catch (e) { slot.innerHTML = `<span class="tb-err">${esc(e.message)}</span>`; }
+});
+document.addEventListener("visibilitychange", () => { if (!document.hidden && document.body.classList.contains("tb")) tbLoad(); });
+window.addEventListener("hashchange", () => setTab(location.hash === "#torbox"));
 refresh();
 setInterval(refresh, 2000);
+loadDaily();
+setInterval(loadDaily, 300000);
 </script>
 </body>
 </html>

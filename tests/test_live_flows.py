@@ -1,13 +1,22 @@
 """Runs the real code against a fake AIOStreams. Run with: python -m unittest discover tests"""
 import base64
+import collections
+import html.parser
+import http.client
 import http.server
 import json
 import os
+import re
+import shutil
+import signal
+import socket
+import subprocess
 import sys
 import tempfile
 import threading
 import time
 import unittest
+import unittest.mock
 import urllib.error
 import urllib.request
 
@@ -120,6 +129,9 @@ class Base(unittest.TestCase):
         lf._aio.update(cookie=None, retry=0, error=None)
         lf.daily.clear()
         lf.split.clear()
+        lf.HOSTS = set()
+        lf._problems.clear()
+        lf._beat["at"] = time.monotonic()
 
 
 class Feed(Base):
@@ -297,7 +309,6 @@ class Problems(Base):
         bad = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Redirect)
         threading.Thread(target=bad.serve_forever, daemon=True).start()
         lf.AIO_URL = f"http://127.0.0.1:{bad.server_address[1]}"
-        self.assertFalse(lf.state.get("x"))
         lf.poll()
         self.assertEqual(got, [])
         for s in (other, bad):
@@ -438,7 +449,7 @@ class Config(Base):
                 lf.HERE = here
 
 
-class Page(Base):
+class PageBase(Base):
     @classmethod
     def setUpClass(cls):
         super().setUpClass()
@@ -461,6 +472,8 @@ class Page(Base):
         except urllib.error.HTTPError as e:
             return e.code, e.read(), e.headers
 
+
+class Page(PageBase):
     def test_routes(self):
         self.assertEqual(self.get("/")[0], 200)
         self.assertEqual(self.get("/api/state")[0], 200)
@@ -556,7 +569,9 @@ class FakeTorBox(http.server.BaseHTTPRequestHandler):
         pass
 
 
-class TorBox(Base):
+class TorBoxBase(Base):
+    """A fake TorBox beside the fake AIOStreams. Holds no tests, so the classes below don't run each other's."""
+
     def setUp(self):
         super().setUp()
         self.tb = http.server.ThreadingHTTPServer(("127.0.0.1", 0), FakeTorBox)
@@ -572,6 +587,8 @@ class TorBox(Base):
     def restore(self):
         lf.TORBOX_API, lf.TORBOX_STATUS, lf.TORBOX_KEY = self.old
 
+
+class TorBox(TorBoxBase):
     def test_account_counts_and_status_page(self):
         t = lf.torbox_read()
         self.assertIsNone(t["error"])
@@ -609,6 +626,26 @@ class TorBox(Base):
         self.assertIn("Can't reach TorBox", t["error"])
         self.assertIsNone(t["status"])
 
+    def test_answer_cut_off_halfway_is_a_connection_problem(self):
+        with unittest.mock.patch.object(lf._opener, "open", cut_off):
+            t = lf.torbox_read()
+            tab = lf.tab_state()
+        self.assertIn("Can't reach TorBox", t["error"])
+        self.assertIn("Can't reach TorBox", tab["error"])
+
+    def test_panel_keeps_going_after_an_error(self):
+        naps = []
+
+        def nap(_s):
+            naps.append(1)
+            if len(naps) == 3:
+                raise SystemExit
+        with unittest.mock.patch.object(lf, "torbox_read", side_effect=[RuntimeError, RuntimeError, lf.torbox_read()]), unittest.mock.patch.object(lf.time, "sleep", nap):
+            with self.assertRaises(SystemExit):
+                lf.torbox_loop()
+        self.assertEqual(lf.state["torbox"]["account"]["plan"], "Pro")
+        self.assertEqual([e["text"] for e in lf.events], ["TorBox panel error: RuntimeError"])
+
     def test_without_a_key_the_page_gets_nothing(self):
         lf.poll()
         self.assertNotIn("torbox", lf.state)
@@ -623,8 +660,7 @@ class TorBox(Base):
         self.assertEqual(FakeTorBox.seen, [])
 
 
-
-class TorBoxTab(TorBox):
+class TorBoxTab(TorBoxBase):
     """The tab: names, plan and queue to read; TorBox's controls only behind FLOWS_PASSWORD and a custom header."""
 
     def setUp(self):
@@ -709,6 +745,23 @@ class TorBoxTab(TorBox):
         code, body = self.call("/api/torbox/action", {"op": "delete", "id": 7}, "pw2")
         self.assertEqual((code, body["error"]), (502, "Torrent is still being processed"))
 
+    def test_cut_off_answers_reach_the_buttons_as_an_error(self):
+        lf.PAGE_PASSWORD = "pw2"
+        with unittest.mock.patch.object(lf._opener, "open", cut_off):
+            self.assertEqual(self.call("/api/torbox/action", {"op": "delete", "id": 7}, "pw2")[0], 502)
+            self.assertEqual(self.call("/api/torbox/link?t=7&f=0", password="pw2")[0], 502)
+
+    def test_add_a_torrent_file(self):
+        lf.PAGE_PASSWORD = "pw2"
+        body = {"op": "add", "file": {"name": 'a"\r\nb.torrent', "data": base64.b64encode(b"d4:infoe").decode()}, "only_cached": True, "seed": 9}
+        self.assertEqual(self.call("/api/torbox/action", body, "pw2")[0], 200)
+        sent = FakeTorBox.bodies[-1]
+        self.assertIn(b'filename="ab.torrent"', sent)
+        self.assertIn(b"\r\n\r\nd4:infoe\r\n", sent)
+        self.assertIn(b'name="add_only_if_cached"\r\n\r\ntrue', sent)
+        self.assertIn(b'name="seed"\r\n\r\n1\r\n', sent)
+        self.assertEqual(self.call("/api/torbox/action", {"op": "add", "file": {"name": "a", "data": "not base64!"}}, "pw2")[0], 400)
+
     def test_download_link(self):
         lf.PAGE_PASSWORD = "pw2"
         self.addCleanup(setattr, lf, "PAGE_PASSWORD", "")
@@ -737,6 +790,275 @@ class TorBoxTab(TorBox):
         self.assertEqual(len(s["torrents"]), 6)
         self.assertEqual(self.call("/api/torbox/action", {"op": "delete", "id": 1000}, "pw2")[0], 403)
         self.assertEqual(FakeTorBox.seen, [])
+
+
+def cut_off(*_args, **_kwargs):
+    raise http.client.IncompleteRead(b"")
+
+
+class Broken(Base):
+    """Answers that are half right, cut off or refused."""
+
+    def answers(self, **changed):
+        """AIOStreams' answers with one path's data replaced."""
+        real = dict(ANSWERS)
+        self.addCleanup(ANSWERS.update, real)
+        ANSWERS.update({"/api/v1" + k: v for k, v in changed.items()})
+
+    def test_one_odd_part_does_not_freeze_the_rest(self):
+        self.answers(**{"/dashboard/analytics/addons?range=24h": {"addons": None}, "/dashboard/system": {"cpu": 5},
+                        "/dashboard/streams/history?limit=500&offset=0": {"entries": [{"startedAt": int(time.time() * 1000), "bytesServed": "x"}]}})
+        for _ in range(3):
+            lf.poll()
+        self.assertTrue(lf.state["viewers"]["ok"])
+        self.assertIsNone(lf.state["stats"]["addons"])
+        self.assertIsNone(lf.state["stats"]["system"])
+        self.assertEqual(lf.state["stats"]["bandwidth"]["total"], 2**30)
+        said = [e["text"] for e in lf.events if "addon figures" in e["text"]]
+        self.assertEqual(said, ["Couldn't read AIOStreams' addon figures: TypeError"])
+
+    def test_odd_streams_are_a_feed_problem_not_a_crash(self):
+        for bad in ({"streams": [None]}, {"streams": None}, {"streams": [], "summary": 3}, {"streams": [{"start": "x", "currentBytes": 1}]}):
+            FakeAio.feed_body = {"data": bad}
+            lf.poll()
+            self.assertFalse(lf.state["viewers"]["ok"], bad)
+            self.assertIn(lf.TESTED_VERSION, lf.state["viewers"]["error"])
+
+    def test_no_total_speed_counts_as_zero(self):
+        FakeAio.feed_body = {"data": {"streams": [], "summary": {"totalBytesPerSec": None}}}
+        lf.poll()
+        self.assertEqual(lf.state["to_viewers"], 0)
+
+    def test_a_collector_error_is_said_once(self):
+        naps = []
+
+        def nap(_s):
+            naps.append(1)
+            if len(naps) == 5:
+                raise SystemExit
+        with unittest.mock.patch.object(lf, "poll", side_effect=RuntimeError), unittest.mock.patch.object(lf.time, "sleep", nap):
+            with self.assertRaises(SystemExit):
+                lf.poller()
+        self.assertEqual([e["text"] for e in lf.events], ["Collector error: RuntimeError"])
+
+    def test_answer_cut_off_halfway_is_a_connection_problem(self):
+        with unittest.mock.patch.object(lf._opener, "open", cut_off):
+            lf.poll()
+        self.assertEqual(lf.state["viewers"]["error"], lf.UNREACHABLE)
+
+    def test_refused_session_does_not_log_in_again_and_again(self):
+        FakeAio.feed_status = 401
+        for _ in range(5):
+            lf.poll()
+        self.assertEqual(len([s for s in FakeAio.seen if s[0] == "POST"]), 1)
+        self.assertIn("refuses the session", lf.state["viewers"]["error"])
+        self.assertGreater(lf._aio["retry"], time.monotonic() + lf.LOGIN_RETRY - 60)
+
+    def test_failed_reads_are_tried_again_soon(self):
+        reads = iter([None, 5, 6])
+        clock = unittest.mock.patch.object(lf.time, "monotonic", side_effect=[0, 14, 16, 300, 317])
+        with clock:
+            self.assertEqual([lf.cached("k", 300, lambda: next(reads)) for _ in range(5)], [None, None, 5, 5, 6])
+
+    def test_unreachable_skips_the_other_reads(self):
+        lf.poll()
+        lf._cache.clear()
+        asked = []
+        with unittest.mock.patch.object(lf, "aio_call", side_effect=lambda path, *a, **k: asked.append(path) or cut()):
+            lf.poll()
+        self.assertEqual(asked, ["/dashboard/streams/live"])
+
+
+def cut():
+    raise ConnectionError
+
+
+class SavedParts(Base):
+    def write(self, data):
+        with open(lf.DATA_FILE, "w") as f:
+            f.write(data if isinstance(data, str) else json.dumps(data))
+
+    def test_one_damaged_part_keeps_the_others(self):
+        day = {"daily": [[lf.DAY_MS, 7]], "split": {str(lf.DAY_MS): {"Debrid": 4}}}
+        for bad in ({"history": 5}, {"history": [[9e15]]}, {"events": 3}, {"events": [{"t": 1}]}, {"viewers": {"k": 1}}):
+            lf.daily.clear()
+            lf.split.clear()
+            self.write({"hidden": False, "history": [], "events": [], "viewers": {}, **day, **bad})
+            lf.load()
+            self.assertEqual((lf.daily, lf.split), ({lf.DAY_MS: 7}, {lf.DAY_MS: {"Debrid": 4}}), bad)
+            self.assertTrue(os.path.exists(lf.DATA_FILE + ".bad"), bad)
+            os.remove(lf.DATA_FILE + ".bad")
+
+    def test_good_and_older_files_leave_no_copy(self):
+        self.write({"history": [], "events": [], "viewers": {}})
+        lf.load()
+        self.assertEqual(os.listdir(self.data.name), ["state.json"])
+
+    def test_unreadable_file_is_kept_unless_viewers_are_hidden(self):
+        self.write("{half")
+        lf.load()
+        lf.save()
+        with open(lf.DATA_FILE + ".bad") as f:
+            self.assertEqual(f.read(), "{half")
+        lf.HIDE = True
+        self.write("{half")
+        lf.load()
+        self.assertFalse(os.path.exists(lf.DATA_FILE + ".bad"))
+
+    def test_endless_numbers_are_ignored(self):
+        self.write('{"daily": [[%d, Infinity]], "split": {"%d": {"Debrid": Infinity}}}' % (lf.DAY_MS, lf.DAY_MS))
+        lf.load()
+        self.assertEqual(lf.daily, {})
+        self.assertEqual(lf.split, {lf.DAY_MS: {}})
+
+    def test_saves_at_the_same_time_leave_a_whole_file(self):
+        lf.events.extend({"t": i, "level": "info", "text": "x" * 5000} for i in range(40))
+        said = []
+        with unittest.mock.patch.object(lf, "log", said.append):
+            threads = [threading.Thread(target=lambda: [lf.save() for _ in range(5)]) for _ in range(4)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+        self.assertEqual(said, [])
+        with open(lf.DATA_FILE) as f:
+            self.assertEqual(len(json.load(f)["events"]), 40)
+
+    def test_shutdown_saves_and_ignores_a_second_signal(self):
+        self.addCleanup(signal.signal, signal.SIGTERM, signal.getsignal(signal.SIGTERM))
+        with self.assertRaises(SystemExit):
+            lf.stop()
+        self.assertTrue(os.path.exists(lf.DATA_FILE))
+        self.assertEqual(signal.getsignal(signal.SIGTERM), signal.SIG_IGN)
+
+
+class Startup(Base):
+    def test_address_must_be_complete(self):
+        for url in ("aiostreams:3000", "aiostreams", "http://", "ftp://aiostreams", "http://aiostreams:port", "http://[::1"):
+            lf.AIO_URL = url
+            self.assertIn("full address", lf.config_problem() or "", url)
+        for url in ("http://aiostreams:3000", "https://aio.example.org/base", "http://[2001:db8::1]:3000"):
+            lf.AIO_URL = url
+            self.assertIsNone(lf.config_problem(), url)
+
+    def test_warns_when_open_to_the_network(self):
+        with unittest.mock.patch.dict(os.environ, {"FLOWS_IN_CONTAINER": ""}), unittest.mock.patch.object(lf, "BIND", "0.0.0.0"):
+            self.assertTrue(lf.open_to_network())
+            lf.PAGE_PASSWORD = "pw"
+            self.assertFalse(lf.open_to_network())
+            lf.PAGE_PASSWORD = ""
+            os.environ["FLOWS_IN_CONTAINER"] = "1"
+            self.assertFalse(lf.open_to_network())
+            os.environ["FLOWS_IN_CONTAINER"] = ""
+            for bind in ("127.0.0.1", "::1", "localhost"):
+                lf.BIND = bind
+                self.assertFalse(lf.open_to_network(), bind)
+
+    def test_log_lines_have_the_time(self):
+        with unittest.mock.patch("builtins.print") as out:
+            lf.log("hello")
+        self.assertRegex(" ".join(out.call_args.args), r"^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d [+-]\d{4} hello$")
+
+    def test_empty_status_parts_mean_the_default(self):
+        # compose.yaml passes an empty value when .env doesn't set it.
+        code = "import live_flows as lf; print(len(lf.TORBOX_PARTS), lf.TORBOX_PARTS[0])"
+        for value, want in (("", "4 API"), ("Usenet Service, API", "2 Usenet Service")):
+            out = subprocess.run([sys.executable, "-B", "-c", code], cwd=APP, env={**os.environ, "TORBOX_STATUS_PARTS": value}, capture_output=True, text=True, check=True)
+            self.assertEqual(out.stdout.strip(), want)
+
+    def test_documented_settings_reach_the_container(self):
+        with open(os.path.join(ROOT, "README.md"), encoding="utf-8") as f:
+            table = f.read().split("## ⚙️ Settings")[1].split("\n---")[0]
+        with open(os.path.join(ROOT, "compose.yaml"), encoding="utf-8") as f:
+            compose = f.read()
+        names = {n for row in re.findall(r"^\| (`.*?) \|", table, re.M) for n in re.findall(r"`(\w+)`", row)}
+        self.assertIn("TORBOX_STATUS_PARTS", names)
+        for name in names - {"FLOWS_DEMO", "FLOWS_DATA"}:  # for docker run and running it directly
+            self.assertIn("${" + name, compose, name)
+
+
+class Connections(PageBase):
+    """Raw requests, for what urllib won't send."""
+
+    def raw(self, head, wait=5):
+        with socket.create_connection(self.page.server_address, timeout=wait) as c:
+            c.sendall(head.encode())
+            return c.makefile("rb").read().decode()
+
+    def status(self, host, path="/api/state"):
+        return int(self.raw(f"GET {path} HTTP/1.1\r\nHost: {host}\r\n\r\n").split()[1])
+
+    def test_unknown_host_names_are_refused_without_a_password(self):
+        for host in ("127.0.0.1:8300", "192.0.2.4", "[2001:db8::1]:8300", "localhost:8300"):
+            self.assertEqual(self.status(host), 200, host)
+        for host in ("evil.example.org", "evil.example.org:8300", "127.0.0.1.example.org", "localhost.example.org"):
+            for path in ("/", "/api/state", "/api/daily", "/api/torbox/state"):
+                self.assertEqual(self.status(host, path), 403, host)
+        self.assertEqual(self.status("evil.example.org", "/health"), 200)
+        lf.HOSTS = {"flows.example.org"}
+        self.assertEqual(self.status("Flows.example.org:443"), 200)
+        lf.HOSTS, lf.PAGE_PASSWORD = set(), "pw"
+        self.assertEqual(self.status("evil.example.org"), 401)
+
+    def test_idle_connections_are_closed(self):
+        self.assertEqual(lf.Handler.timeout, 30)
+        with unittest.mock.patch.object(lf.Handler, "timeout", 0.3):
+            self.assertEqual(self.raw(""), "")
+
+    def test_negative_length_is_refused(self):
+        lf.PAGE_PASSWORD = "pw"
+        auth = base64.b64encode(b"a:pw").decode()
+        with unittest.mock.patch.object(lf, "TORBOX_KEY", "x"):
+            for length, want in (("-1", 400), ("-5", 400), ("x", 400), (str(9 * 2**20), 413)):
+                got = self.raw(f"POST /api/torbox/action HTTP/1.1\r\nX-Live-Flows: 1\r\nAuthorization: Basic {auth}\r\nContent-Length: {length}\r\n\r\n")
+                self.assertEqual(int(got.split()[1]), want, length)
+
+    def test_health_fails_when_readings_stop(self):
+        self.assertEqual(self.get("/health")[0], 200)
+        lf._beat["at"] -= lf.STALLED + 1
+        self.assertEqual(self.get("/health")[0], 503)
+        lf.poll()
+        self.assertEqual(self.get("/health")[0], 200)
+
+    def test_state_carries_the_servers_time(self):
+        lf.poll()
+        s = json.loads(self.get("/api/state")[1])
+        self.assertLess(abs(s["now"] - s["updated"]), 5000)
+
+
+ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+APP = os.path.join(ROOT, "app")
+
+
+class PageCode(unittest.TestCase):
+    """The page itself. The script runs in Node with a stand-in for the browser (page_harness.js)."""
+
+    @classmethod
+    def setUpClass(cls):
+        with open(os.path.join(APP, "index.html"), encoding="utf-8") as f:
+            cls.html = f.read()
+
+    def test_ids_are_unique_and_exist(self):
+        ids = []
+
+        class Ids(html.parser.HTMLParser):
+            def handle_starttag(self, tag, attrs):
+                ids.extend(v for k, v in attrs if k == "id")
+        Ids().feed(self.html)
+        self.assertEqual([i for i, n in collections.Counter(ids).items() if n > 1], [])
+        self.assertEqual(set(re.findall(r'\$\("(\w+)"\)', self.html)) - set(ids), set())
+
+    def test_text_in_attributes_is_escaped(self):
+        found = re.findall(r'(?:title|aria-label|alt|href|data-name)="\$\{([^}]*)', self.html)
+        self.assertGreater(len(found), 5)
+        self.assertEqual([x for x in found if not x.startswith("esc(") and x != "nm"], [])
+
+    @unittest.skipUnless(shutil.which("node"), "needs Node")
+    def test_page_script(self):
+        harness = os.path.join(ROOT, "tests", "page_harness.js")
+        out = subprocess.run(["node", harness, os.path.join(APP, "index.html")], capture_output=True, text=True, encoding="utf-8", timeout=60,
+                             env={**os.environ, "TZ": "America/New_York"})
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
 
 
 if __name__ == "__main__":

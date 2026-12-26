@@ -126,6 +126,7 @@ It shows live numbers only, so it has no offline mode.
 | `AIOSTREAMS_NETWORK` | The Docker network the two share. Default `aiostreams_default` |
 | `AIOSTREAMS_USER`, `AIOSTREAMS_PASSWORD` | The admin login. Required |
 | `FLOWS_PASSWORD` | Asks for a password on the page. Any username works |
+| `FLOWS_HOSTS` | Only needed without `FLOWS_PASSWORD`: the host names you open the page on, such as `flows.example.org`, separated by commas. IP addresses and `localhost` always work |
 | `FLOWS_HIDE_VIEWERS` | `1` removes IPs, usernames, countries and filenames on the server, so no browser ever gets them |
 | `TORBOX_API_KEY` | Optional. Your TorBox API key turns on the TorBox panel and tab. Read [TorBox](#torbox) first |
 | `TORBOX_STATUS_PARTS` | Which parts of [TorBox's status page](https://status.torbox.app) count. Default `API,Database,Public torrents,Private torrents` |
@@ -176,13 +177,17 @@ The page shows your viewers' IP addresses and what they are watching, so treat i
 - **Before you open the port or put it behind a reverse proxy:** set `FLOWS_PASSWORD`, and use HTTPS, because the password
   is sent with every request. There is no limit on password attempts, so a VPN or an access-controlled proxy is better
   than leaving it on the open internet.
-- **To share the page with others,** set `FLOWS_HIDE_VIEWERS=1`. The button on the page only hides things on your screen.
+- **Opening it on a host name without a password?** Add the name to `FLOWS_HOSTS`. Other names are refused, because another website
+  could otherwise read the page through your browser (DNS rebinding).
+- **To share the page with others,** set `FLOWS_HIDE_VIEWERS=1`. The button on the page only hides things on your screen. Source
+  labels stay visible, and an addon on your own network shows its host name or IP there: rename it with `FLOWS_SOURCE_NAMES`.
 
 ### What it does and doesn't keep
 
 - Stream URLs never reach the browser or the disk, only the source label.
 - The last 15 minutes of the chart and the last 40 events are saved in the `live-flows-data` volume, in a file only its owner can read. **That file holds viewer IPs
   and filenames**, unless `FLOWS_HIDE_VIEWERS=1` is on. Turning that setting on also removes what was saved before.
+- If that file is ever damaged, a copy is kept beside it as `state.json.bad`, except with `FLOWS_HIDE_VIEWERS=1`.
 - Daily traffic, total and per source label, is saved there too and kept, so you can page back through it. It holds no viewer data.
 - Your AIOStreams login is never saved.
 - Country lookups use a copy of the DB-IP file inside the image, so viewer IPs aren't sent anywhere.
@@ -228,6 +233,13 @@ user. Live Flows waits 5 minutes between attempts so it can't trip the login lim
 
 **"Can't reach AIOStreams"?** Check `AIOSTREAMS_NETWORK` and the container name in `AIOSTREAMS_URL`. Right after both start,
 this can show for a few seconds: Live Flows tries again every 15 seconds until AIOStreams answers.
+
+**"This host name isn't allowed"?** Set `FLOWS_PASSWORD`, or add the name in your address bar to `FLOWS_HOSTS`.
+
+**"AIOStreams accepts the login but refuses the session"?** Live Flows waits 5 minutes before the next login. Check that
+`AIOSTREAMS_URL` points straight at AIOStreams, not at a proxy that changes cookies.
+
+**"Live Flows has stopped updating"?** Restart the container. If it comes back, please open an issue with the log.
 
 **"TorBox refused the API key"?** Copy the key again from TorBox's settings into `TORBOX_API_KEY`, then restart Live Flows.
 

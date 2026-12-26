@@ -2,6 +2,13 @@
 .env
 .env.*
 !.env.example
+*.pem
+*.key
+compose.override.yaml
+
+# Saved data: holds viewer IPs and filenames
+state.json*
+/data/
 
 # Built while the image is made
 app/geo/
@@ -9,9 +16,12 @@ app/geo/
 # Python
 __pycache__/
 *.pyc
+.venv/
 
-# Logs
+# Logs, temporary files and backups
 *.log
+*.tmp
+*.bak
 
 # OS files
 .DS_Store

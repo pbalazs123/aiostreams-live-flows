@@ -21,7 +21,9 @@ import base64
 import binascii
 import collections
 import hashlib
+import functools
 import hmac
+import http.client
 import http.server
 import ipaddress
 import json
@@ -41,6 +43,8 @@ TESTED_VERSION = "2.37.0"
 STEP = 2
 POINTS = 450
 SAVE_EVERY = 30
+RETRY_FAILED = 15               # a read that failed is tried again this soon, however long a good answer is kept
+STALLED = 120                   # /health fails when no reading has finished for this long
 ICONS = ("/icons/icon-180.png", "/icons/icon-192.png", "/icons/icon-512.png")
 LOGIN_RETRY = 300
 LOGIN_RETRY_UNREACHABLE = 15   # AIOStreams not listening yet, e.g. both just started
@@ -62,6 +66,14 @@ def env_on(name):
     return os.environ.get(name, "").strip().lower() in ("1", "true", "yes", "on")
 
 
+def log(text):
+    print(time.strftime("%Y-%m-%d %H:%M:%S %z"), text, flush=True)
+
+
+def parse_list(raw):
+    return [p.strip() for p in raw.split(",") if p.strip()]
+
+
 def parse_names(raw):
     """FLOWS_SOURCE_NAMES: debrid=TorBox,addon.example.org=My addon"""
     return {k.strip().lower(): v.strip() for k, v in (p.split("=", 1) for p in raw.split(",") if "=" in p)}
@@ -75,11 +87,13 @@ HIDE = env_on("FLOWS_HIDE_VIEWERS")
 PAGE_PASSWORD = os.environ.get("FLOWS_PASSWORD", "")
 SOURCE_NAMES = parse_names(os.environ.get("FLOWS_SOURCE_NAMES", ""))
 BIND = os.environ.get("FLOWS_BIND", "0.0.0.0")
+# Host names the page may be opened on without a page password, see host_allowed.
+HOSTS = {h.lower() for h in parse_list(os.environ.get("FLOWS_HOSTS", ""))}
 PORT = int(os.environ.get("FLOWS_PORT", "8300"))
 DATA_FILE = os.path.join(os.environ.get("FLOWS_DATA", "/data"), "state.json")
 TORBOX_KEY = os.environ.get("TORBOX_API_KEY", "").strip()
 # Parts of TorBox's status page that streaming from TorBox depends on.
-TORBOX_PARTS = [p.strip() for p in os.environ.get("TORBOX_STATUS_PARTS", "API,Database,Public torrents,Private torrents").split(",") if p.strip()]
+TORBOX_PARTS = parse_list(os.environ.get("TORBOX_STATUS_PARTS", "")) or ["API", "Database", "Public torrents", "Private torrents"]
 TORBOX_API = "https://api.torbox.app/v1/api"
 TORBOX_STATUS = "https://status.torbox.app/index.json"
 TORBOX_READS = ("/user/me", "/torrents/mylist", "/queued/getqueued", "/torrents/requestdl")
@@ -100,6 +114,11 @@ _geo = {}
 _seen = {"viewers": {}, "feed_ok": None}
 _aio = {"cookie": None, "retry": 0, "error": None}
 _save_failed = {"said": False}
+_save_lock = threading.Lock()
+_beat = {"at": time.monotonic()}  # when the last reading finished
+_problems = set()
+UNREACHABLE = "Can't reach AIOStreams at AIOSTREAMS_URL"
+BAD_DATA = (AttributeError, IndexError, KeyError, OverflowError, TypeError, ValueError)
 # Bytes served per UTC day (day start in ms -> bytes), and the same days by source label (-> {label: bytes}). Kept for good.
 daily = {}
 split = {}
@@ -110,45 +129,95 @@ def save():
     if DEMO:
         return
     try:
-        tmp = DATA_FILE + ".tmp"
-        with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
-            json.dump({"hidden": HIDE, "history": list(history), "events": list(events), "viewers": _seen["viewers"],
-                       "daily": sorted(daily.items()), "split": split}, f)
-        os.replace(tmp, DATA_FILE)
+        with _save_lock:  # the shutdown handler and the poller must not write the same .tmp at once
+            with lock:
+                text = json.dumps({"hidden": HIDE, "history": list(history), "events": list(events), "viewers": _seen["viewers"],
+                                   "daily": sorted(daily.items()), "split": split})
+            tmp = DATA_FILE + ".tmp"
+            with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
+                f.write(text)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, DATA_FILE)
         _save_failed["said"] = False
     except (OSError, RuntimeError, ValueError) as e:
-        # RuntimeError: the poller changed a list while the shutdown handler was copying it.
         if not _save_failed["said"]:
-            print(f"Keeping data in memory only, can't write to {DATA_FILE}: {type(e).__name__}", flush=True)
+            log(f"Keeping data in memory only, can't write to {DATA_FILE}: {type(e).__name__}")
         _save_failed["said"] = True
 
 
 def load():
+    """Each part on its own, so one damaged part can't take the daily history with it."""
+    bad = DATA_FILE + ".bad"
+    if HIDE:
+        # The copy kept below may hold viewers from before the setting was turned on.
+        try:
+            os.remove(bad)
+        except OSError:
+            pass
     try:
         with open(DATA_FILE) as f:
             saved = json.load(f)
-        now = int(time.time() * 1000)
-        points = [[int(p[0]), p[1]] for p in saved["history"] if now - p[0] <= POINTS * STEP * 1000]
-        # Saved before FLOWS_HIDE_VIEWERS was turned on: those events and viewers must not come back.
-        keep = saved.get("hidden") or not HIDE
-        saved_events = list(saved["events"]) if keep else []
-        viewers = dict(saved["viewers"]) if keep else {}
-        if not all(isinstance(e, dict) for e in saved_events):
-            raise ValueError("events")
-        saved_daily, saved_split = saved.get("daily") or [], saved.get("split") or {}
+        if not isinstance(saved, dict):
+            raise ValueError("not an object")
     except FileNotFoundError:
         return
-    except (OSError, ValueError, KeyError, TypeError, IndexError, AttributeError) as e:
-        print(f"Starting without saved data: {type(e).__name__}", flush=True)
+    except OSError as e:
+        log(f"Starting without saved data: {type(e).__name__}")
         return
-    history.extend(points)
-    if points:
-        # A gap in the line for the time this wasn't running, rather than a straight line across it.
-        history.append([now, None])
-    events.extend(saved_events)
-    _seen["viewers"] = viewers
-    merge_daily(saved_daily)
-    merge_split(saved_split)
+    except ValueError:
+        saved, damaged = {}, ["everything"]
+    else:
+        damaged = []
+    now = int(time.time() * 1000)
+
+    def load_history():
+        points = [[int(p[0]), None if p[1] is None else float(p[1])] for p in saved.get("history", []) if now - p[0] <= POINTS * STEP * 1000]
+        history.extend(points)
+        if points:
+            # A gap in the line for the time this wasn't running, rather than a straight line across it.
+            history.append([now, None])
+
+    def load_events():
+        found = saved.get("events", [])
+        if not isinstance(found, list) or not all(isinstance(e, dict) and isinstance(e.get("text"), str) for e in found):
+            raise ValueError("events")
+        events.extend(found)
+
+    def load_viewers():
+        found = saved.get("viewers", {})
+        if not isinstance(found, dict) or not all(isinstance(v, dict) for v in found.values()):
+            raise ValueError("viewers")
+        _seen["viewers"] = found
+
+    def load_days():
+        if not isinstance(saved.get("daily") or [], list):
+            raise ValueError("daily")
+        merge_daily(saved.get("daily"))
+
+    def load_split():
+        if not isinstance(saved.get("split") or {}, dict):
+            raise ValueError("split")
+        merge_split(saved.get("split"))
+
+    parts = {"history": load_history, "daily": load_days, "split": load_split}
+    # Saved before FLOWS_HIDE_VIEWERS was turned on: those events and viewers must not come back.
+    if saved.get("hidden") or not HIDE:
+        parts.update(events=load_events, viewers=load_viewers)
+    for name, part in parts.items():
+        try:
+            part()
+        except BAD_DATA:
+            damaged.append(name)
+    if damaged:
+        kept = ""
+        if not HIDE:
+            try:
+                os.replace(DATA_FILE, bad)
+                kept = f". The damaged file is kept as {bad}"
+            except OSError:
+                pass
+        log(f"Saved data is damaged ({', '.join(damaged)}), starting without that{kept}")
 
 
 def merge_daily(days):
@@ -156,7 +225,7 @@ def merge_daily(days):
     for d in days if isinstance(days, list) else []:
         try:
             t, b = int(d[0]), int(d[1] or 0)
-        except (TypeError, ValueError, IndexError):
+        except (TypeError, ValueError, IndexError, OverflowError):
             continue
         if t % DAY_MS == 0 and b > daily.get(t, 0):
             daily[t] = b
@@ -173,11 +242,12 @@ def merge_split(days):
             continue
         day = split.setdefault(t, {})
         for label, b in by.items():
-            if isinstance(b, (int, float)) and not isinstance(b, bool) and b > day.get(str(label), 0):
+            if isinstance(b, (int, float)) and not isinstance(b, bool) and b < float("inf") and b > day.get(str(label), 0):
                 day[str(label)] = int(b)
 
 
 def stop(*_args):
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)  # a second one would interrupt this save
     save()
     sys.exit(0)
 
@@ -186,11 +256,33 @@ def event(level, text):
     events.appendleft({"t": int(time.time() * 1000), "level": level, "text": text})
 
 
-def cached(key, ttl, fn):
+def problem(key, text):
+    """Say a lasting problem once, not every 2 seconds: that would push everything else out of the events."""
+    if key not in _problems:
+        _problems.add(key)
+        event("crit", text)
+        log(text)
+
+
+def section(name, fn):
+    """One part of AIOStreams' answers. If its shape is unexpected only that part goes missing, not the whole page."""
+    try:
+        value = fn()
+    except BAD_DATA as e:
+        problem(name, f"Couldn't read AIOStreams' {name}: {type(e).__name__}")
+        return None
+    _problems.discard(name)
+    return value
+
+
+def cached(key, ttl, fn, fetch=True):
+    """None means the read failed, and is kept for a short time only. With fetch off: what is still fresh, or None."""
     now = time.monotonic()
     hit = _cache.get(key)
-    if hit and now - hit[0] < ttl:
+    if hit and now - hit[0] < (ttl if hit[1] is not None else min(ttl, RETRY_FAILED)):
         return hit[1]
+    if not fetch:
+        return None
     value = fn()
     _cache[key] = (now, value)
     return value
@@ -206,6 +298,18 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 _opener = urllib.request.build_opener(NoRedirect)
 
 
+def broken_answers(fn):
+    """An answer cut off halfway raises HTTPException, which isn't an OSError. Here it counts as a connection problem like the others."""
+    @functools.wraps(fn)
+    def call(*args, **kwargs):
+        try:
+            return fn(*args, **kwargs)
+        except http.client.HTTPException as e:
+            raise ConnectionError(type(e).__name__) from None
+    return call
+
+
+@broken_answers
 def aio_call(path, data=None, cookie=None):
     headers = {"Accept": "application/json", "User-Agent": "aiostreams-live-flows"}
     if data is not None:
@@ -230,7 +334,7 @@ def aio_login():
         status, _body, headers = aio_call("/auth/login", {"username": AIO_USER, "password": AIO_PASSWORD})
     except OSError:
         # No answer is not a refused password: try again soon, it can't trip the rate limit.
-        _aio.update(retry=time.monotonic() + LOGIN_RETRY_UNREACHABLE, error="Can't reach AIOStreams at AIOSTREAMS_URL")
+        _aio.update(retry=time.monotonic() + LOGIN_RETRY_UNREACHABLE, error=UNREACHABLE)
         return False
     for c in headers.get_all("Set-Cookie") or []:
         if status == 200 and c.startswith("aiostreams.session="):
@@ -248,6 +352,7 @@ class TorBoxRefused(Exception):
     pass
 
 
+@broken_answers
 def torbox_get(path, params=None):
     """GET one TorBox API path with the key. Only paths in TORBOX_READS."""
     if path not in TORBOX_READS:
@@ -271,6 +376,7 @@ class TorBoxSaid(ValueError):
     """TorBox refused an action and said why ("not cached", "too many active"...): the page shows its words."""
 
 
+@broken_answers
 def torbox_send(method, path, body, content_type):
     """Send one change to TorBox. Only paths in TORBOX_WRITES, and only from the tab's buttons."""
     if path not in TORBOX_WRITES:
@@ -287,9 +393,13 @@ def torbox_send(method, path, body, content_type):
             out = json.load(e)
         except ValueError:
             raise ValueError(f"status {e.code}") from None
+        if not isinstance(out, dict):
+            raise ValueError(f"status {e.code}") from None
         raise TorBoxSaid(str(out.get("detail") or out.get("error") or f"TorBox answered {e.code}")[:200]) from None
-    if not isinstance(out, dict) or not out.get("success", True):
-        raise TorBoxSaid(str((out or {}).get("detail") or (out or {}).get("error") or "TorBox said no")[:200])
+    if not isinstance(out, dict):
+        raise ValueError("TorBox gave no answer")
+    if not out.get("success", True):
+        raise TorBoxSaid(str(out.get("detail") or out.get("error") or "TorBox said no")[:200])
     with lock:
         for k in ("tb:mylist", "tb:queued", "tb:me"):
             _cache.pop(k, None)  # the next read shows the change
@@ -427,6 +537,7 @@ def tab_action(body):
     return f"{label} {done}"
 
 
+@broken_answers
 def torbox_status_page():
     """TorBox's public status page (no key): the watched parts that aren't operational, and open notices about them."""
     req = urllib.request.Request(TORBOX_STATUS, headers={"Accept": "application/json", "User-Agent": "aiostreams-live-flows"})
@@ -492,16 +603,24 @@ def torbox_problem(t):
     return "TorBox: " + ", ".join(f"{i['name']} {i['status']}" for i in issues) if issues else None
 
 
+def torbox_poll():
+    value = torbox_read()
+    with lock:
+        before = torbox_problem(state.get("torbox")) if state.get("torbox") else ""
+    now = torbox_problem(value)
+    if before != "" and now != before:
+        event("warn" if now else "good", now or "TorBox is back to normal")
+    with lock:
+        state["torbox"] = value
+
+
 def torbox_loop():
     while True:
-        value = torbox_read()
-        with lock:
-            before = torbox_problem(state.get("torbox")) if state.get("torbox") else ""
-        now = torbox_problem(value)
-        if before != "" and now != before:
-            event("warn" if now else "good", now or "TorBox is back to normal")
-        with lock:
-            state["torbox"] = value
+        try:
+            torbox_poll()
+            _problems.discard("torbox")
+        except Exception as e:
+            problem("torbox", f"TorBox panel error: {type(e).__name__}")
         time.sleep(TORBOX_EVERY)
 
 
@@ -516,9 +635,12 @@ def aio_get(path):
     if DEMO:
         return demo.read(path), None
     try:
+        new_session = False
         for _ in range(2):
-            if not _aio["cookie"] and not aio_login():
-                return None, _aio["error"] or "Waiting to retry the login"
+            if not _aio["cookie"]:
+                if not aio_login():
+                    return None, _aio["error"] or "Waiting to retry the login"
+                new_session = True
             status, body, _h = aio_call(path, cookie=_aio["cookie"])
             if status == 200:
                 data = json.loads(body).get("data")
@@ -532,16 +654,20 @@ def aio_get(path):
                 return None, unsupported()
             if status != 401:
                 return None, f"AIOStreams answered with status {status}"
-            # The session ran out: log in once more.
             _aio["cookie"] = None
-        return None, _aio["error"] or "AIOStreams keeps refusing the session"
+            if new_session:
+                # Logging in again won't help, and doing it every 2 seconds would trip the login rate limit.
+                _aio.update(retry=time.monotonic() + LOGIN_RETRY, error="AIOStreams accepts the login but refuses the session")
+                break
+            # The session ran out: log in once more.
+        return None, _aio["error"]
     except ValueError:
         return None, unsupported()
     except OSError:
-        return None, "Can't reach AIOStreams at AIOSTREAMS_URL"
+        return None, UNREACHABLE
 
 
-def read_version():
+def read_version(fetch=True):
     def read():
         if DEMO:
             return demo.VERSION
@@ -550,7 +676,7 @@ def read_version():
             return (json.loads(body).get("data") or {}).get("version") if status == 200 else None
         except (OSError, ValueError, AttributeError):
             return None
-    return cached("version", 300, read)
+    return cached("version", 300, read, fetch)
 
 
 def source_of(transport, url):
@@ -582,8 +708,13 @@ def viewers():
     data, error = aio_get("/dashboard/streams/live")
     if data is None:
         return {"ok": False, "error": error}
-    if not isinstance(data.get("streams"), list):
+    try:
+        return read_streams(data)
+    except BAD_DATA:
         return {"ok": False, "error": unsupported()}
+
+
+def read_streams(data):
     streams = []
     for s in data["streams"]:
         streams.append({
@@ -598,10 +729,13 @@ def viewers():
             "bps": s.get("bytesPerSec"),
             **viewer_fields(s),
         })
-    return {"ok": True, "streams": streams, "total_bps": (data.get("summary") or {}).get("totalBytesPerSec", 0)}
+    return {"ok": True, "streams": streams, "total_bps": float((data.get("summary") or {}).get("totalBytesPerSec") or 0)}
 
 
-def stats():
+def stats(fetch=True):
+    def part(key, ttl, name, fn):
+        return cached(key, ttl, lambda: section(name, fn), fetch)
+
     def addons():
         data, _e = aio_get("/dashboard/analytics/addons?range=24h")
         if data is None:
@@ -631,8 +765,8 @@ def stats():
         return {"cpu_pct": cpu.get("total"), "load1": (cpu.get("loadavg") or [None])[0], "cores": cpu.get("cores"),
                 "mem_used": mem.get("used"), "mem_total": mem.get("total"), "disk_used": disk.get("used"), "disk_total": disk.get("total")}
 
-    return {"addons": cached("addons", 60, addons), "bandwidth": cached("bandwidth", 300, bandwidth),
-            "history": cached("history", 30, finished), "system": cached("system", 10, system)}
+    return {"addons": part("addons", 60, "addon figures", addons), "bandwidth": part("bandwidth", 300, "daily traffic", bandwidth),
+            "history": part("history", 30, "finished streams", finished), "system": part("system", 10, "server usage", system)}
 
 
 def country(ip):
@@ -705,8 +839,8 @@ def finished_by_day():
     return days
 
 
-def count_days(feed, st):
-    finished = cached("split", SPLIT_EVERY, finished_by_day)
+def count_days(feed, st, fetch=True):
+    finished = cached("split", SPLIT_EVERY, lambda: section("stream history", finished_by_day), fetch)
     if finished is not None and feed["ok"]:
         # Streams still playing count toward the day they started.
         finished = {t: dict(by) for t, by in finished.items()}
@@ -726,21 +860,24 @@ def poll():
     if _seen["feed_ok"] is not None and _seen["feed_ok"] != feed["ok"]:
         event("good" if feed["ok"] else "crit", "AIOStreams feed is back" if feed["ok"] else "AIOStreams feed stopped answering")
     if _seen["feed_ok"] != feed["ok"]:
-        print("AIOStreams feed OK" if feed["ok"] else f"AIOStreams feed problem: {feed['error']}", flush=True)
+        log("AIOStreams feed OK" if feed["ok"] else f"AIOStreams feed problem: {feed['error']}")
     _seen["feed_ok"] = feed["ok"]
     if feed["ok"]:
-        viewer_events(feed)
+        section("viewers", lambda: viewer_events(feed))
     to_viewers = feed.get("total_bps", 0) * 8 / 1e6 if feed["ok"] else None
     history.append([int(time.time() * 1000), to_viewers])
-    st = stats()
-    count_days(feed, st)
+    # When AIOStreams doesn't answer, waiting for every other read to time out too would only hold the page up.
+    fetch = feed["ok"] or feed["error"] != UNREACHABLE
+    st = stats(fetch)
+    section("traffic split", lambda: count_days(feed, st, fetch))
+    version = read_version(fetch)
     with lock:
         state.update({
             "ready": True,
             "updated": int(time.time() * 1000),
             "demo": DEMO,
             "hidden": HIDE,
-            "version": read_version(),
+            "version": version,
             "to_viewers": to_viewers,
             "viewers": feed,
             "stats": st,
@@ -748,6 +885,7 @@ def poll():
             "history": list(history),
             "events": list(events)[:15],
         })
+    _beat["at"] = time.monotonic()
 
 
 def poller():
@@ -756,17 +894,35 @@ def poller():
         started = time.monotonic()
         try:
             poll()
+            _problems.discard("poll")
         except Exception as e:
-            event("crit", f"Collector error: {type(e).__name__}")
+            problem("poll", f"Collector error: {type(e).__name__}")
         if started - saved_at >= SAVE_EVERY:
             save()
             saved_at = started
         time.sleep(max(0.2, STEP - (time.monotonic() - started)))
 
 
+def host_allowed(header):
+    """Without a page password, another website could point its own name at this address and read the page through the browser of
+    someone who can reach it (DNS rebinding). That needs a name: IP addresses, localhost and FLOWS_HOSTS are safe."""
+    if PAGE_PASSWORD or DEMO or not header:
+        return True
+    host = header.strip().lower()
+    host = host[1:].partition("]")[0] if host.startswith("[") else host.partition(":")[0]
+    if host == "localhost" or host in HOSTS:
+        return True
+    try:
+        ipaddress.ip_address(host)
+        return True
+    except ValueError:
+        return False
+
+
 class Handler(http.server.BaseHTTPRequestHandler):
     server_version = "live-flows"
     sys_version = ""
+    timeout = 30  # a connection that sends nothing doesn't hold its thread forever
 
     def send(self, code, kind, body, extra=()):
         self.send_response(code)
@@ -796,7 +952,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         path = self.path.split("?", 1)[0]
         if path == "/health":
-            self.send(200, "text/plain", b"ok")
+            stalled = time.monotonic() - _beat["at"] > STALLED
+            self.send(503 if stalled else 200, "text/plain", b"stalled" if stalled else b"ok")
         # Browsers fetch these without the page's password, and they hold nothing private.
         elif path == "/manifest.webmanifest":
             with open(os.path.join(HERE, "manifest.webmanifest"), "rb") as f:
@@ -804,6 +961,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         elif path in ICONS:
             with open(os.path.join(HERE, path.lstrip("/")), "rb") as f:
                 self.send(200, "image/png", f.read())
+        elif not host_allowed(self.headers.get("Host")):
+            self.send(403, "text/plain", b"This host name isn't allowed. Set FLOWS_PASSWORD, or add the name to FLOWS_HOSTS")
         elif not self.allowed():
             self.send(401, "text/plain", b"password required", [("WWW-Authenticate", 'Basic realm="AIOStreams Live Flows", charset="UTF-8"')])
         elif path == "/":
@@ -811,7 +970,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 self.send(200, "text/html; charset=utf-8", f.read())
         elif path == "/api/state":
             with lock:
-                body = json.dumps(state).encode()
+                # "now" beside "updated" lets the page see old figures, whatever its own clock says.
+                body = json.dumps({**state, "now": int(time.time() * 1000)}).encode()
             self.send(200, "application/json", body)
         elif path == "/api/torbox/state":
             self.send(200, "application/json", json.dumps(tab_state()).encode())
@@ -854,6 +1014,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.send_json(403, {"error": "The buttons need FLOWS_PASSWORD" if tab_enabled() and not DEMO else "Not available here"})
         try:
             n = int(self.headers.get("Content-Length") or 0)
+            if n < 0:
+                raise ValueError("length")
             if n > 8 * 2**20:
                 return self.send_json(413, {"error": "Too large"})
             body = json.loads(self.rfile.read(n) or b"{}")
@@ -886,7 +1048,24 @@ def config_problem():
     missing = [n for n, v in (("AIOSTREAMS_URL", AIO_URL), ("AIOSTREAMS_USER", AIO_USER), ("AIOSTREAMS_PASSWORD", AIO_PASSWORD)) if not v]
     if missing:
         return "Missing " + ", ".join(missing) + ". Set them, or set FLOWS_DEMO=1 to try the page with simulated data."
+    try:
+        url = urllib.parse.urlsplit(AIO_URL)
+        good = url.scheme in ("http", "https") and url.hostname and url.port != 0
+    except ValueError:
+        good = False
+    if not good:
+        return "AIOSTREAMS_URL must be a full address, such as http://aiostreams:3000"
     return None
+
+
+def open_to_network():
+    """The image sets FLOWS_IN_CONTAINER: there Docker's port setting decides who can connect."""
+    if PAGE_PASSWORD or DEMO or env_on("FLOWS_IN_CONTAINER") or BIND == "localhost":
+        return False
+    try:
+        return not ipaddress.ip_address(BIND).is_loopback
+    except ValueError:
+        return True
 
 
 def start_demo():
@@ -902,17 +1081,19 @@ def start_demo():
 
 
 if __name__ == "__main__":
-    problem = config_problem()
-    if problem:
-        sys.exit(problem)
+    wrong = config_problem()
+    if wrong:
+        sys.exit(wrong)
     if DEMO:
         start_demo()
     else:
         load()
     signal.signal(signal.SIGTERM, stop)
-    print(f"AIOStreams Live Flows on {BIND}:{PORT}" + (" (demo data)" if DEMO else ""), flush=True)
+    log(f"AIOStreams Live Flows on {BIND}:{PORT}" + (" (demo data)" if DEMO else ""))
+    if open_to_network():
+        log("Warning: other devices on your network can open this page without a password. Set FLOWS_PASSWORD, or FLOWS_BIND=127.0.0.1")
     # Said either way, so a key that never reached the container shows up in the container's log.
-    print("TorBox panel on" if TORBOX_KEY or DEMO else "TorBox panel off: no TORBOX_API_KEY in the container", flush=True)
+    log("TorBox panel on" if TORBOX_KEY or DEMO else "TorBox panel off: no TORBOX_API_KEY in the container")
     threading.Thread(target=poller, daemon=True).start()
     if TORBOX_KEY or DEMO:
         threading.Thread(target=torbox_loop, daemon=True).start()

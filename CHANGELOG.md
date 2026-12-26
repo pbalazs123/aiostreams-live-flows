@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.5.0 (26 December 2026)
+
+- **Changed:** without `FLOWS_PASSWORD` the page only opens on an IP address, `localhost` or a name in the new `FLOWS_HOSTS` setting.
+  Otherwise another website could read it through your browser. If you open it on a host name without a password, add that name
+- **`compose.yaml` changed:** it now passes on `FLOWS_HOSTS` and `TORBOX_STATUS_PARTS`, which had no effect in `.env` before
+- The page says so when its figures have stopped updating, instead of staying on "LIVE", and the container's health check fails
+- One unexpected answer from AIOStreams no longer stops the whole page: only that part goes missing
+- The TorBox panel no longer stops for good after a broken connection
+- If AIOStreams accepts the login but refuses the session, Live Flows waits 5 minutes instead of logging in again and again
+- A damaged data file no longer loses the daily traffic: the readable parts are used and a copy is kept
+- After a failed read, the traffic, addon and server figures come back within 15 seconds instead of up to 5 minutes
+- "Hide viewers and titles" also covers the TorBox tab and TorBox events
+- TorBox status notices show in the TorBox panel again, and the tab keeps its "Read only" note
+- Without a TorBox key the page no longer shows an empty TorBox panel
+- Dates under "Traffic per day" are right in time zones behind UTC
+- Addon names are escaped in the status light's text
+- Idle connections close after 30 seconds, and an `AIOSTREAMS_URL` without `http://` is refused at startup
+- Log lines have the date and time, so `TZ` now does something
+- The monthly rebuild uses the latest release, not unreleased work
+
 ## 0.4.0 (30 November 2026)
 
 - Traffic per day is split by source, and ‹ › page back 30 days at a time. Live Flows now keeps every day it has seen in the `/data`

@@ -1411,8 +1411,9 @@ class Startup(Base):
                 self.assertFalse(lf.open_to_network(), bind)
 
     def run_program(self, **env):
-        """The real program up to where it would open its port, so nothing listens on the network during the tests."""
-        code = ("import runpy, socketserver, sys\ndef bind(self): print('BIND', self.server_address[0]); sys.stdout.flush(); raise SystemExit(0)\n"
+        """The real program up to where it would open its port, so nothing listens on the network during the tests. BIND is one write on its own line:
+        the program's other thread can log in the middle of a print, which writes piece by piece when PYTHONUNBUFFERED is set as in the image."""
+        code = ("import runpy, socketserver, sys\ndef bind(self): sys.stdout.write(f'\\nBIND {self.server_address[0]}\\n'); sys.stdout.flush(); raise SystemExit(0)\n"
                 "socketserver.TCPServer.server_bind = bind\nimport http.server; http.server.HTTPServer.server_bind = bind\nrunpy.run_path('live_flows.py', run_name='__main__')")
         clean = {k: v for k, v in os.environ.items() if not k.startswith(("AIOSTREAMS_", "FLOWS_", "TORBOX_"))}
         good = {"AIOSTREAMS_URL": "https://127.0.0.1:9", "AIOSTREAMS_USER": "SYNTH-USER", "AIOSTREAMS_PASSWORD": "SYNTH-PASS", "FLOWS_PASSWORD": "SYNTH-PAGE", "FLOWS_DATA": self.data.name}

@@ -99,7 +99,7 @@ docker buildx imagetools inspect $IMAGE:latest
 | Image | All platforms | amd64 | arm64 | Scan |
 |---|---|---|---|---|
 | 0.5.0 | `sha256:e614b7e27c8ae3b1247f27753d8e453dabed3e346927fc52cbab670c01cfbe1f` | `sha256:fc7c0286c9bc7985e197618475ba04c331f29307e7afe41da60f079ef74a95de` | `sha256:4148ac671fa0a29a7835f31c9cdce411b3fa2e5ee14ba84b227876bb38c08f80` | 2 January 2027, Grype 0.124.0, same result on both: 18 high, 6 of them without a fix yet. The rest are fixed by Alpine updates 0.5.0 doesn't have |
-| 0.6.0 | | | | From the run of the tag `v0.6.0` |
+| 0.6.0 | `sha256:964f261cf4f8cc0fe855d34eb7def2a38c74c01d1c2590a3d0102ebe6ee5da3a` | `sha256:8f069358c27020ebcfc2e6b98f3413c5278686491719fd9a5af6bfbb0d490539` | `sha256:462b67ef937cd86b41486467b54132d9620836cca3b60708bbf6373928a22667` | 2 January 2027, Grype 0.124.0, [run 53305600770](https://github.com/pbalazs123/aiostreams-live-flows/actions/runs/53305600770), same result on both: 6 high, all without a fix yet |
 
 ## The way back: 0.5.0
 
@@ -120,8 +120,11 @@ The build, the scan, `smoke.sh` and `upgrade.py` on both platforms run on GitHub
 
 - [x] The first update from 0.5.0 and back with real Docker and Compose: passed on amd64 and arm64 on 2 January 2027, in
       [run 53303201915](https://github.com/pbalazs123/aiostreams-live-flows/actions/runs/53303201915) of commit `d075277c93cf22d5f1e4be573b6c2920b9a4dbc0`. Same volume and daily totals throughout
-- [ ] The digests of the published 0.6.0 and `latest` are the ones in the scan record of the tag's own run
-- [ ] The first `publish` run, which also shows that Skopeo copies the file with its digests unchanged
+- [x] The first `publish` run: passed on 2 January 2027, in [run 53305600770](https://github.com/pbalazs123/aiostreams-live-flows/actions/runs/53305600770) of the tag `v0.6.0`. Skopeo copied the file with its digests unchanged
+- [x] The digests of the published 0.6.0 and `latest` are the ones in the scan record of that run, for the index and both platforms. Read from GHCR without logging in, on
+      2 January 2027
+- [ ] The published image, downloaded from GHCR and started on both platforms, as in "After the release". The same digests were started before publishing, from the built file
+- [ ] 0.6.0 with a real AIOStreams on a real server. Until now it only ran with a mock
 - [ ] The queue between two `publish` runs. The decision about `latest` is covered by the tests, the waiting is GitHub's
 
 ## Start and update

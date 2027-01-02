@@ -42,14 +42,14 @@
 | **Traffic** | Speed over the last 15 minutes, and data served per day split by source. Page back 30 days at a time, as far as Live Flows has counted |
 | **Addon health** | Requests, errors and response times from the last 24 hours. Failing addons show in the status at the top |
 | **Filters and details** | Filter streams by title, source, resolution or state, and click one for its details. |
-| **Log export** | A file for bug reports, without IPs, usernames, titles or host names |
-| **TorBox (optional)** | With your TorBox API key: a TorBox tab with your plan and torrents, and a status light on the debrid bubble. Problems with TorBox's service, your key or your plan show in the status at the top. With a page password the tab also has TorBox's buttons: add, delete, rename, reannounce and download links |
+| **Log export** | A file for bug reports, that is safe to post: figures, times and fixed messages. Addons and sources are numbered, and IPs, usernames, titles, host names and raw error texts are left out |
+| **TorBox (optional)** | With your TorBox API key: a TorBox tab with your plan and torrents, and a status light on the debrid bubble. Problems with TorBox's service, your key or your plan show in the status at the top. With `TORBOX_CONTROLS=1` the tab also has TorBox's buttons: add, delete, rename, reannounce and download links |
 | **Server usage** | The host's CPU, memory and disk usage, and AIOStreams' own share and uptime, with no agent to install |
 | **Day and night** | Follows your system's theme, or pick one with the button in the header |
 | **Phones and tablets** | A layout for small screens, and it can be installed as an app |
 | **Survives restarts** | The chart and daily traffic are saved to a Docker volume |
 | **History** | Recently finished streams, who watched them and how they ended |
-| **Private by default** | Opens on the local machine only, loads nothing from outside, and has a server-side setting to hide viewers |
+| **Private by default** | Needs a password, opens on the local machine only, loads nothing from outside, and has a server-side setting to hide viewers |
 
 ---
 
@@ -68,7 +68,9 @@ Then open <http://127.0.0.1:8300>.
 
 ## 📦 Install
 
-You need AIOStreams running in Docker, and password login turned on.
+You need AIOStreams running in Docker with password login turned on, and an HTTPS address for it. Without HTTPS, read
+[The connection to AIOStreams](#the-connection-to-aiostreams) first. Live Flows doesn't start until the address, the login and a page
+password are set.
 
 **1. Add an admin user for the dashboard.** In AIOStreams' `AIOSTREAMS_AUTH`, add a user with a long random password that
 has no commas or colons. Read [The admin login](#the-admin-login) first.
@@ -89,13 +91,18 @@ docker inspect aiostreams --format '{{range $name, $net := .NetworkSettings.Netw
 
 ```bash
 mkdir aiostreams-live-flows && cd aiostreams-live-flows
-curl -fsSLO https://raw.githubusercontent.com/pbalazs123/aiostreams-live-flows/main/compose.yaml
-curl -fsSL https://raw.githubusercontent.com/pbalazs123/aiostreams-live-flows/main/.env.example -o .env
+curl -fsSLO https://raw.githubusercontent.com/pbalazs123/aiostreams-live-flows/v0.6.0/compose.yaml
+curl -fsSL https://raw.githubusercontent.com/pbalazs123/aiostreams-live-flows/v0.6.0/.env.example -o .env
 chmod 600 .env
 nano .env
 ```
 
-Set `AIOSTREAMS_NETWORK` to the network from step 2, and set `AIOSTREAMS_USER` and `AIOSTREAMS_PASSWORD`.
+Set all of these:
+
+- `AIOSTREAMS_URL`: AIOStreams' address, such as `https://aiostreams.example.org`
+- `AIOSTREAMS_NETWORK`: the network from step 2
+- `AIOSTREAMS_USER` and `AIOSTREAMS_PASSWORD`: the user from step 1
+- `FLOWS_PASSWORD`: a new password for opening the page. `openssl rand -hex 24` makes a good one
 
 **4. Start it:**
 
@@ -103,12 +110,83 @@ Set `AIOSTREAMS_NETWORK` to the network from step 2, and set `AIOSTREAMS_USER` a
 docker compose up -d
 ```
 
-Open <http://127.0.0.1:8300> on that machine. On a remote server, use an SSH tunnel:
-`ssh -L 8300:127.0.0.1:8300 you@server`.
+Open <http://127.0.0.1:8300> on that machine and enter `FLOWS_PASSWORD`. Any username works. On a remote server, use an SSH tunnel:
+`ssh -L 8300:127.0.0.1:8300 you@server`, or [HTTPS at a reverse proxy](#keep-it-private).
 
 To update, run `docker compose pull && docker compose up -d`. When the [changelog](CHANGELOG.md) says `compose.yaml` changed,
-download it again first (or copy the change into your own). To remove it, run `docker compose down -v` (`-v` also deletes the
+download the new release's file first (or copy the change into your own). With `FLOWS_VERSION` set, change that too. Coming from 0.5.0 or older? Follow the steps below. To remove it, run `docker compose down -v` (`-v` also deletes the
 saved data), then remove the `liveflows` user from AIOStreams.
+
+### ⬆️ Update from 0.5.0 or older
+
+0.6.0 doesn't start without changes to `.env` and a new `compose.yaml`. Your saved chart and daily traffic stay: both versions use the same
+`live-flows-data` volume. Do everything in the folder you installed it in, because Docker Compose names the volume after the folder. From
+another one you start with an empty volume.
+
+**1. Keep a copy of both files:**
+
+```bash
+cp compose.yaml compose.yaml.old && cp .env .env.old
+```
+
+**2. Edit your own `.env`.** Don't replace it with the example, which has no passwords in it.
+
+| Line | What to do |
+|---|---|
+| `FLOWS_VERSION=0.6.0` | Add it. It picks the image that belongs to the `compose.yaml` of step 3 |
+| `FLOWS_PASSWORD=` | Must have a value now. `openssl rand -hex 24` makes one |
+| `AIOSTREAMS_URL=` | Change it to AIOStreams' `https://` address. To keep `http://aiostreams:3000`, leave that in and add `AIOSTREAMS_ALLOW_HTTP=1`, after reading [The connection to AIOStreams](#the-connection-to-aiostreams) |
+| `TORBOX_CONTROLS=1` | Add it only if you want to keep TorBox's buttons and download links |
+| `FLOWS_HOSTS=` | No longer needed, remove it |
+
+**3. Download the `compose.yaml` of the same release:**
+
+```bash
+curl -fsSLO https://raw.githubusercontent.com/pbalazs123/aiostreams-live-flows/v0.6.0/compose.yaml
+```
+
+If you had changed `compose.yaml`, for example the port, make the same change in the new one. Or keep yours and copy the `image` line and the
+lines `AIOSTREAMS_ALLOW_HTTP` and `TORBOX_CONTROLS` from the new one: settings in `.env` only work when `compose.yaml` uses them.
+
+**4. Update, and check that it started.** The second line should show the tag `0.6.0`:
+
+```bash
+docker compose pull && docker compose up -d
+docker compose images
+docker compose logs --tail 20
+```
+
+Don't run `docker compose down -v`, which deletes the saved data. Keep the two `.old` files until you are sure you won't go back, then
+delete them: `.env.old` holds your passwords.
+
+With `FLOWS_VERSION` set you stay on that release. To follow the newest one and get the monthly rebuilds, which only `latest` has, remove the line.
+
+### 🛡️ Security updates of the image
+
+- **The Python base image is pinned by digest,** so a build always starts from the same, known base. Dependabot looks for a newer build of it every
+  week and proposes it as a pull request. It reaches you with the next release.
+- **Alpine's own updates are installed during every build.** The monthly rebuild of `latest` gets them without a new release. A numbered image such
+  as `0.6.0` isn't rebuilt: update to a newer release for those.
+- **Nothing is published without a scan and a test run.** The amd64 and arm64 images are scanned with [Grype](https://github.com/anchore/grype), then tested and started. Exactly those images are
+  published. A high or critical problem that has a fix stops it; ones without a fix yet are listed. The results and the image digests are on
+  the run's page under [Actions](https://github.com/pbalazs123/aiostreams-live-flows/actions/workflows/image.yml) for 90 days.
+
+### ⏪ Go back to 0.5.0
+
+In the same folder, put the old files back and name the old image, because 0.5.0's own `compose.yaml` asks for `latest`:
+
+```bash
+cp compose.yaml compose.yaml.new && cp .env .env.new
+sed 's|aiostreams-live-flows:latest|aiostreams-live-flows:0.5.0|' compose.yaml.old > compose.yaml
+cp .env.old .env
+docker compose pull && docker compose up -d
+docker compose images
+```
+
+- **Your saved data stays,** because 0.5.0 reads the same file in the same volume. Don't use `down -v` here either.
+- **No `compose.yaml.old`?** Download [0.5.0's file](https://raw.githubusercontent.com/pbalazs123/aiostreams-live-flows/v0.5.0/compose.yaml) as `compose.yaml.old` first.
+  Coming from another version, use its number in both places.
+- **You also lose the new protections.** With an empty `FLOWS_PASSWORD`, 0.5.0 opens without a password. With one set, its TorBox buttons are on.
 
 ### 📱 Use it as an app
 
@@ -126,18 +204,24 @@ It shows live numbers only, so it has no offline mode.
 
 | Setting | What it does |
 |---|---|
-| `AIOSTREAMS_URL` | How this container reaches AIOStreams. Default `http://aiostreams:3000` |
+| `FLOWS_VERSION` | The release to run, such as `0.6.0`, without a `v`. Empty follows the newest one. Use the `compose.yaml` of the same release |
+| `AIOSTREAMS_URL` | AIOStreams' HTTPS address, such as `https://aiostreams.example.org`. Required |
+| `AIOSTREAMS_ALLOW_HTTP` | `1` allows an `http://` address. Off by default. Read [The connection to AIOStreams](#the-connection-to-aiostreams) first |
 | `AIOSTREAMS_NETWORK` | The Docker network the two share. Default `aiostreams_default` |
 | `AIOSTREAMS_USER`, `AIOSTREAMS_PASSWORD` | The admin login. Required |
-| `FLOWS_PASSWORD` | Asks for a password on the page. Any username works |
-| `FLOWS_HOSTS` | Only needed without `FLOWS_PASSWORD`: the host names you open the page on, such as `flows.example.org`, separated by commas. IP addresses and `localhost` always work |
-| `FLOWS_HIDE_VIEWERS` | `1` removes IPs, usernames, countries and filenames on the server, so no browser ever gets them |
+| `FLOWS_PASSWORD` | The password for opening the page. Any username works. Required, except in demo mode |
+| `FLOWS_TRUSTED_PROXIES` | Optional, for a reverse proxy: its address or range, separated by commas. Read [Limits on requests](#limits-on-requests) first |
+| `FLOWS_HIDE_VIEWERS` | `1` removes IPs, usernames, countries and filenames on the server, so no browser ever gets them, and cleans what was saved before. Sources without a name in `FLOWS_SOURCE_NAMES` become "Other" |
 | `TORBOX_API_KEY` | Optional. Your TorBox API key turns on the TorBox tab and status light. Read [TorBox](#torbox) first |
+| `TORBOX_CONTROLS` | `1` turns on TorBox's buttons and download links for everyone with the page password. Off by default |
 | `TORBOX_STATUS_PARTS` | Which parts of [TorBox's status page](https://status.torbox.app) count. Default `API,Database,Public torrents,Private torrents` |
 | `FLOWS_SOURCE_NAMES` | Nicer source names, such as `debrid=TorBox,addon.example.org=My addon`. The keys are `debrid`, `usenet`, `other` or a host name |
 | `FLOWS_DEMO` | `1` shows simulated data, never contacts AIOStreams and saves nothing |
 | `FLOWS_DATA` | Folder for the saved data. Default `/data`. If it can't be written, Live Flows keeps running from memory and says so in the log |
 | `TZ` | Time zone for the logs. The page uses your browser's time |
+
+Running `python app/live_flows.py` directly, without Docker, only this machine can open the page. `FLOWS_BIND` and `FLOWS_PORT` change the address
+and the port. On an address other devices can reach, the log warns that the page password is sent unencrypted.
 
 ---
 
@@ -154,6 +238,17 @@ this, but you are still trusting this program with an admin login.
   every user in `AIOSTREAMS_AUTH` an admin. That includes logins you only hand out for proxying, once password login is on.
   Limit them with, for example, `AIOSTREAMS_AUTH_PERMISSIONS=you=admin,liveflows=admin,friends=proxy`.
 
+### The connection to AIOStreams
+
+Every login sends the admin password to AIOStreams, and every read sends its session. So `AIOSTREAMS_URL` has to be `https://`, and its
+certificate is always checked. Redirects are never followed.
+
+- **Private certificate authority?** Mount its certificate into the container and set `SSL_CERT_FILE` to that path, both in a
+  `compose.override.yaml`. With TorBox turned on, the file has to include the public authorities too.
+- **No HTTPS address for AIOStreams?** Set `AIOSTREAMS_ALLOW_HTTP=1` and, for example, `AIOSTREAMS_URL=http://aiostreams:3000`. This is only
+  safe while both containers are on the same machine and every container on that Docker network is one you trust: any of them could read the
+  admin login. A network with only these two (and your proxy) is best. Never use it across machines or the internet.
+
 ### TorBox
 
 Optional, and off unless `TORBOX_API_KEY` is set. Once a minute Live Flows reads TorBox's public status page, which needs no key, and
@@ -162,9 +257,13 @@ with the key your account and your torrent list, for the status light and the wa
 The **TorBox tab** lists your torrents and the queue, with names, files, sizes and state, like torbox.app. It reads them every
 30 seconds while it is open.
 
-- **The buttons need `FLOWS_PASSWORD`.** Add download (magnet or .torrent), delete, rename, reannounce, resume, start or remove from
-  the queue, and download links change your TorBox account, so without a page password the tab is read only. Each button acts on
-  one torrent; Live Flows never uses TorBox's "all" option. Deletes and adds are kept among the events in Export logs, without names.
+- **The buttons need `TORBOX_CONTROLS=1`.** Without it the tab is read only, and the server refuses changes and download links. With it you can
+  add downloads (magnet or .torrent), delete, rename, reannounce, resume, start or remove from the queue, and get download links. Each button acts on
+  one torrent; Live Flows never uses TorBox's "all" option. A new name has 2 to 199 characters, and a rename leaves the torrent's tags alone. Deletes and adds are kept among the events in Export logs, without names.
+- **There is one password, so there are no separate roles.** Everyone who knows `FLOWS_PASSWORD` is the same user, and with `TORBOX_CONTROLS=1`
+  all of them can use the buttons. If others may only look, leave it off on the page they use. Run a second Live Flows for yourself with its own
+  container name, port, data volume and password, turn the buttons on there, and keep it behind its own login, such as an
+  access-controlled proxy or a VPN.
 - **The key is a full key.** TorBox has no read-only keys. It stays on the server and is never saved or sent to the browser.
   The code only makes the TorBox calls on its two lists (reads and changes), and the tests check this.
 - **Torrent names show on the tab,** and they say what people watch. With `FLOWS_HIDE_VIEWERS=1` there is no tab.
@@ -178,20 +277,75 @@ The **TorBox tab** lists your torrents and the queue, with names, files, sizes a
 The page shows your viewers' IP addresses and what they are watching, so treat it as personal data.
 
 - **By default only the machine it runs on can open it.** The port is bound to `127.0.0.1`.
-- **Before you open the port or put it behind a reverse proxy:** set `FLOWS_PASSWORD`, and use HTTPS, because the password
-  is sent with every request. There is no limit on password attempts, so a VPN or an access-controlled proxy is better
-  than leaving it on the open internet.
-- **Opening it on a host name without a password?** Add the name to `FLOWS_HOSTS`. Other names are refused, because another website
-  could otherwise read the page through your browser (DNS rebinding).
+- **It always asks for `FLOWS_PASSWORD`.** Only the health check, the app's icons and its manifest open without it, and they hold
+  nothing private.
+- **From another device, use an SSH tunnel or HTTPS.** Live Flows itself only speaks HTTP and the password is sent with every request, so
+  never open the port to the network. Keep it on `127.0.0.1` and let a reverse proxy on the same machine handle HTTPS. With Caddy that is:
+
+  ```
+  flows.example.org {
+      reverse_proxy 127.0.0.1:8300
+  }
+  ```
+
+- **Wrong passwords are limited,** see [Limits on requests](#limits-on-requests). A VPN or an access-controlled proxy is still better than leaving it
+  on the open internet.
 - **To share the page with others,** set `FLOWS_HIDE_VIEWERS=1`. The button on the page only hides things on your screen. Source
-  labels stay visible, and an addon on your own network shows its host name or IP there: rename it with `FLOWS_SOURCE_NAMES`.
+  labels stay visible, but only "Debrid", "Usenet" and the names in `FLOWS_SOURCE_NAMES`: every other host is counted as "Other", because
+  a host name can give away your network.
+
+### Limits on requests
+
+These are fixed, and far above what the page needs: it asks for its figures every 2 seconds, and 20 open tabs are no problem.
+
+| What | Limit | After that |
+|---|---|---|
+| Requests at the same time | 64, and 8 more that only answer `/health` | 503, then the connection is closed |
+| Wrong page passwords from one address | 20 in 5 minutes | 429 for that address until the 5 minutes are over, also with the right password |
+| Wrong page passwords from everyone | 100 in 5 minutes | 429 for addresses that didn't log in during the last 12 hours |
+| TorBox changes and download links, everyone together | 30 a minute, 4 at the same time | 429. Reading the TorBox tab goes on |
+| An uploaded `.torrent` | 5 MB, and it has to be a valid one | 400, and nothing is sent to TorBox |
+| An answer from AIOStreams or TorBox | 16 MB (TorBox's status page 4 MB) | It is dropped, and the page says so |
+| Time for a request to come in | 10 seconds, and 60 for an uploaded `.torrent` | The connection is closed |
+| Time for an answer from AIOStreams or TorBox | 15 seconds, and 60 for a TorBox change | The page says it can't be reached |
+
+A 429 says in `Retry-After` how many seconds to wait. The counts are only in memory, so a restart clears them.
+
+**Visitors who reach Live Flows from the same address share one limit.** 20 wrong passwords by any of them lock all of them out for up to 5
+minutes. Everyone behind one reverse proxy or SSH tunnel has the same address, and with Docker it can be so for everyone: depending on how Docker
+is set up and how the port is published, connections can arrive from Docker's gateway instead of the visitor's own address. The
+[Docker smoke test](docs/docker-smoke-test.md) shows how to see which address arrives. To limit each visitor separately:
+
+- **Best: do it at the proxy,** which sees the real addresses. In nginx that is `limit_req_zone $binary_remote_addr` with `limit_req`, with room for
+  a request every 2 seconds from each open tab. Caddy needs a plugin for it. Or use the proxy's own login, which also keeps guesses away from Live Flows.
+- **Or set `FLOWS_TRUSTED_PROXIES`** to the proxy's address as it arrives at Live Flows. Live Flows then counts by the last address in
+  `X-Forwarded-For` that isn't a trusted proxy. **This is only safe when Live Flows can't be reached except through that proxy,** and the proxy
+  adds the visitor's address to that header itself. Anyone with another way in, such as another program on the same machine when
+  Docker's gateway is the trusted address, could make up a new address for every guess.
+
+The limit for everyone together, 100 in 5 minutes, always applies, also with `FLOWS_TRUSTED_PROXIES` set. Made-up addresses don't get around it, but
+they can use it up, and then addresses that didn't log in lately have to wait.
 
 ### What it does and doesn't keep
 
 - Stream URLs never reach the browser or the disk, only the source label.
 - The last 15 minutes of the chart and the last 40 events are saved in the `live-flows-data` volume, in a file only its owner can read. **That file holds viewer IPs
-  and filenames**, unless `FLOWS_HIDE_VIEWERS=1` is on. Turning that setting on also removes what was saved before.
-- If that file is ever damaged, a copy is kept beside it as `state.json.bad`, except with `FLOWS_HIDE_VIEWERS=1`.
+  and filenames**, unless `FLOWS_HIDE_VIEWERS=1` is on.
+- **Turning on `FLOWS_HIDE_VIEWERS=1` cleans what was saved before,** at the next start: viewers, their events and the side files
+  `state.json.bad` and `state.json.tmp` go. The chart and daily totals stay, and the daily split
+  changes as described below. If a file can't be cleaned, the log says which
+  one, the page still doesn't show its contents, and Live Flows tries again every 30 seconds.
+- **Set the names you want in `FLOWS_SOURCE_NAMES` before that first start.** The cleanup puts the saved split under the names of that moment, for
+  good: once added together, the old breakdown can't be brought back. Only sums per day were saved, so where two labels may hold the same
+  traffic it rather shows too little than counts anything twice:
+  - Sources that share a name now are added up. If that name already has traffic on that day, the larger of the two counts.
+  - Full host names without a name, such as `nas.example.org`, go to "Other" by the same rule.
+  - Any other label, such as an earlier name or a short host name like `nas`, is taken out. That traffic shows as "Not split".
+  - Changing a name later takes its older traffic out too, and a host you name later can be in both "Other" and its new name for the last week.
+- **Backups and snapshots aren't cleaned.** Copies of the volume made by a backup tool, a snapshot or by hand keep the old data for as
+  long as their own retention settings say. Delete those yourself if they matter.
+- If that file is ever damaged, a copy is kept beside it as `state.json.bad`, except with `FLOWS_HIDE_VIEWERS=1`. If it can't be read at all, it is
+  left alone and nothing is saved until the next start.
 - Daily traffic, total and per source label, is saved there too and kept, so you can page back through it. It holds no viewer data.
 - Your AIOStreams login is never saved.
 - Country lookups use a copy of the DB-IP file inside the image, so viewer IPs aren't sent anywhere.
@@ -224,7 +378,7 @@ The TorBox figures were checked against one real TorBox account's answers on 15 
 The request count, AIOStreams' uptime and its own CPU and memory were written from AIOStreams 2.37.0's source code and haven't been checked against
 a real server yet.
 
-**Not tested yet:** the published image, `compose.yaml` and its volume on a real server; installing the app and the layout on real phones and tablets; arm64; real Usenet streams; debrid services other
+**Not tested yet:** the published image, `compose.yaml` and its volume on a real server (the [Docker smoke test](docs/docker-smoke-test.md) lists what to check); installing the app and the layout on real phones and tablets; arm64; real Usenet streams; debrid services other
 than TorBox; other AIOStreams versions; login through OIDC.
 
 ---
@@ -241,7 +395,12 @@ user. Live Flows waits 5 minutes between attempts so it can't trip the login lim
 **"Can't reach AIOStreams"?** Check `AIOSTREAMS_NETWORK` and the container name in `AIOSTREAMS_URL`. Right after both start,
 this can show for a few seconds: Live Flows tries again every 15 seconds until AIOStreams answers.
 
-**"This host name isn't allowed"?** Set `FLOWS_PASSWORD`, or add the name in your address bar to `FLOWS_HOSTS`.
+**It doesn't start and says something is missing?** Set what it names in `.env`, then run `docker compose up -d` again.
+
+**"AIOSTREAMS_URL uses http://"?** Use AIOStreams' HTTPS address, or read [The connection to AIOStreams](#the-connection-to-aiostreams).
+
+**"AIOStreams' HTTPS certificate isn't trusted"?** The address has to match the certificate, so use the name and not an IP address. For a private
+certificate authority, see [The connection to AIOStreams](#the-connection-to-aiostreams).
 
 **"AIOStreams accepts the login but refuses the session"?** Live Flows waits 5 minutes before the next login. Check that
 `AIOSTREAMS_URL` points straight at AIOStreams, not at a proxy that changes cookies.

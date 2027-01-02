@@ -1,9 +1,13 @@
-FROM python:3.13-alpine
+# Pinned, so a build can't pick up another base by surprise. Dependabot proposes the newer ones (README, "Security updates").
+FROM python:3.13-alpine@sha256:2dafa4c95926379dcc636436837cce19e084c7c42cf65f141e011529febca06e
 
 LABEL org.opencontainers.image.title="AIOStreams Live Flows"
 LABEL org.opencontainers.image.description="A live dashboard of who is streaming through AIOStreams"
 LABEL org.opencontainers.image.source="https://github.com/pbalazs123/aiostreams-live-flows"
 LABEL org.opencontainers.image.licenses="MIT"
+
+# Alpine's own fixes since that base was made.
+RUN apk upgrade --no-cache
 
 COPY app /app
 COPY scripts/build_geo.py /tmp/build_geo.py

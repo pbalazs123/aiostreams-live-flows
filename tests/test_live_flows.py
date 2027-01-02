@@ -1,15 +1,19 @@
 """Runs the real code against a fake AIOStreams. Run with: python -m unittest discover tests"""
 import base64
 import collections
+import contextlib
+import hashlib
 import html.parser
 import http.client
 import http.server
+import io
 import json
 import os
 import re
 import shutil
 import signal
 import socket
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -22,6 +26,8 @@ import urllib.request
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "app"))
 import live_flows as lf  # noqa: E402
+sys.path.insert(1, os.path.join(os.path.dirname(__file__), "..", "scripts"))
+import release  # noqa: E402
 
 SECRET_URL = "https://stream.example.net/stream/SECRET-TOKEN/file.mkv"
 LIVE = {"streams": [
@@ -115,11 +121,19 @@ class Base(unittest.TestCase):
     def setUp(self):
         FakeAio.seen, FakeAio.login_status, FakeAio.feed_status, FakeAio.feed_body, FakeAio.expire_next = [], 200, 200, None, False
         lf.AIO_URL, lf.AIO_USER, lf.AIO_PASSWORD = f"http://127.0.0.1:{self.aio.server_address[1]}", "watcher", "pw"
-        lf.DEMO, lf.HIDE, lf.PAGE_PASSWORD, lf.SOURCE_NAMES = False, False, "", {}
+        lf.DEMO, lf.HIDE, lf.PAGE_PASSWORD, lf.SOURCE_NAMES = False, False, "page-pw", {}
+        # The fake AIOStreams speaks plain HTTP on this machine.
+        lf.AIO_ALLOW_HTTP, lf.TORBOX_CONTROLS = True, False
         self.data = tempfile.TemporaryDirectory()
         self.addCleanup(self.data.cleanup)
         lf.DATA_FILE = os.path.join(self.data.name, "state.json")
         lf._save_failed["said"] = False
+        lf._saved.update(unreadable=False, left=[])
+        lf._reading.clear()
+        for limit in (lf._wrong, lf._wrong_all, lf._spent, lf._failed_requests):
+            limit.seen.clear()
+        lf._known.clear()
+        lf.TRUSTED_PROXIES = []
         lf.history.clear()
         lf.events.clear()
         lf.state.clear()
@@ -442,6 +456,7 @@ class Config(Base):
         lf.AIO_PASSWORD = ""
         self.assertIn("AIOSTREAMS_PASSWORD", lf.config_problem())
         self.assertIn("FLOWS_DEMO", lf.config_problem())
+        lf.PAGE_PASSWORD = ""
         lf.DEMO = True
         self.assertIsNone(lf.config_problem())
 
@@ -492,7 +507,8 @@ class PageBase(Base):
         cls.page.server_close()
         super().tearDownClass()
 
-    def get(self, path, password=None):
+    def get(self, path, password="page-pw"):
+        """password=None sends no login."""
         req = urllib.request.Request(f"http://127.0.0.1:{self.page.server_address[1]}{path}")
         if password is not None:
             req.add_header("Authorization", "Basic " + base64.b64encode(b"any:" + password.encode()).decode())
@@ -501,6 +517,282 @@ class PageBase(Base):
                 return r.status, r.read(), r.headers
         except urllib.error.HTTPError as e:
             return e.code, e.read(), e.headers
+
+
+class HideSaved(PageBase):
+    """FLOWS_HIDE_VIEWERS turned on over a folder that was used without it."""
+    PRIVATE = ("zzmark", "203.0.113.", "2001:db8", "nas.internal", "192.0.2.7")
+    DAYS = [[lf.DAY_MS * 20000, 1000], [lf.DAY_MS * 20001, 500]]
+
+    def setUp(self):
+        super().setUp()
+        lf.SOURCE_NAMES = {"debrid": "My debrid", "addon.nas.internal": "My addon"}
+        self.said = []
+        patch = unittest.mock.patch.object(lf, "log", self.said.append)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def old(self, **over):
+        now = int(time.time() * 1000)
+        viewer = {"key": "0123456789", "ip": "203.0.113.5", "user": "zzmark-user", "file": "zzmark.Film.mkv", "country": "no", "source": "nas.internal", "requests": 3}
+        return {"hidden": False, "history": [[now - 60000, 5.5], [now - 2000, 8]], "daily": self.DAYS, "zzmark": "zzmark",
+                "events": [{"t": now, "level": "good", "text": "203.0.113.5 started zzmark.Film.mkv"}, {"t": now, "level": "info", "text": "TorBox: zzmark deleted"},
+                           {"t": now, "level": "zzmark", "text": "AIOStreams feed is back", "zzmark": "zzmark"}],
+                "viewers": {"0123456789": viewer, "zzmark": viewer},
+                "split": {str(self.DAYS[0][0]): {"Debrid": 100, "My debrid": 50, "nas.internal": 200, "192.0.2.7": 30, "zzmark old name": 20, "Other": 5, "Addon.NAS.internal": 70, "My addon": 60},
+                          str(self.DAYS[1][0]): {"nas.internal": 400, "Other": 300, "Usenet": 50}}, **over}
+
+    def write(self, data, name=""):
+        with open(lf.DATA_FILE + name, "w") as f:
+            f.write(data if isinstance(data, str) else json.dumps(data))
+
+    def start(self):
+        """A new process with the setting on."""
+        lf.HIDE = True
+        for x in (lf.history, lf.events, lf.daily, lf.split, lf.state):
+            x.clear()
+        lf.state["ready"] = False
+        lf._seen.update(viewers={}, feed_ok=None)
+        lf.load()
+
+    def files(self):
+        out = {}
+        for name in os.listdir(self.data.name):
+            with open(os.path.join(self.data.name, name), encoding="utf-8") as f:
+                out[name] = f.read()
+        return out
+
+    def clean(self, text):
+        for p in self.PRIVATE:
+            self.assertNotIn(p, text.lower())
+
+    def api(self):
+        """Every answer with data, before and after the first reading."""
+        out = ""
+        for _ in range(2):
+            out += "".join(self.get(p)[1].decode() for p in ("/api/state", "/api/daily", "/api/torbox/state"))
+            lf.poll()
+        self.clean(out)
+        self.clean("".join(self.said))
+        return json.loads(self.get("/api/daily")[1])
+
+    def test_an_upgrade_cleans_the_files_and_keeps_the_traffic(self):
+        self.write(self.old())
+        self.write(self.old(), ".tmp")
+        self.write("{zzmark", ".bad")
+        self.start()
+        files = self.files()
+        self.assertEqual(list(files), ["state.json"])
+        self.clean(files["state.json"])
+        saved = json.loads(files["state.json"])
+        self.assertEqual((saved["hidden"], saved["daily"]), (True, self.DAYS))
+        self.assertEqual([p[1] for p in saved["history"]], [5.5, 8, None])
+        self.assertEqual([(e["level"], e["text"]) for e in saved["events"]], [("info", "AIOStreams feed is back")])
+        self.assertEqual(saved["viewers"], {"0123456789": {"requests": 3}})
+        self.assertEqual(saved["split"], {str(self.DAYS[0][0]): {"My debrid": 100, "Other": 230, "My addon": 70}, str(self.DAYS[1][0]): {"Other": 400, "Usenet": 50}})
+        days = self.api()
+        for d in self.DAYS:
+            self.assertIn(d, days["days"])
+        self.assertEqual(self.said[1:], [])
+
+    def test_restarts_change_nothing_more(self):
+        self.write(self.old())
+        self.start()
+        first = json.loads(self.files()["state.json"])
+        for _ in range(3):
+            self.start()
+            again = json.loads(self.files()["state.json"])
+            self.assertEqual({k: v for k, v in again.items() if k != "history"}, {k: v for k, v in first.items() if k != "history"})
+            self.assertEqual([p for p in again["history"] if p[1] is not None], [p for p in first["history"] if p[1] is not None])
+        self.api()
+
+    def test_a_reading_after_the_cleanup_counts_nothing_twice(self):
+        lf.SOURCE_NAMES = {}
+        with unittest.mock.patch.object(lf, "SPLIT_DAYS", 40000):  # the fake's finished streams are from 1970
+            lf.poll()
+            before = {t: dict(by) for t, by in lf.split.items()}
+            self.assertTrue([k for by in before.values() for k in by if "." in k], before)
+            lf.save()
+            self.start()
+            cleaned = json.dumps(lf.split, sort_keys=True)
+            lf._cache.clear()
+            lf.poll()
+        self.assertEqual(json.dumps(lf.split, sort_keys=True), cleaned)
+        self.assertEqual({t: sum(by.values()) for t, by in lf.split.items()}, {t: sum(by.values()) for t, by in before.items()})
+
+    def relabel(self, names, by, day=lf.DAY_MS * 20000):
+        """The split after the cleanup, which must be the same for every order of the saved labels."""
+        lf.SOURCE_NAMES = lf.parse_names(names)
+        found = []
+        labels = list(by)
+        for order in [labels[i:] + labels[:i] for i in range(len(labels))] + [labels[::-1], sorted(labels), sorted(labels, reverse=True)]:
+            self.write(self.old(split={str(day): {k: by[k] for k in order}}))
+            self.start()
+            found.append(json.dumps(lf.split[day]))  # with the order of the result
+            self.start()
+            self.assertEqual(json.dumps(lf.split[day]), found[0], "a second start changes it")
+            self.assertEqual(sorted(lf.daily.items()), [tuple(d) for d in self.DAYS])
+        self.assertEqual(len(set(found)), 1, found)
+        self.clean(found[0])
+        return json.loads(found[0])
+
+    def test_renamed_builtin_sources_end_in_one_bucket(self):
+        for key, label in lf.BUILTIN_SOURCES.items():
+            names = key + "=My name"
+            self.assertEqual(self.relabel(names, {label: 100, "My name": 60}), {"My name": 100}, key)
+            self.assertEqual(self.relabel(names, {label: 60, "My name": 100}), {"My name": 100}, key)
+            self.assertEqual(self.relabel(names, {label: 60}), {"My name": 60}, key)
+        every = "debrid=D,usenet=U,other=O"
+        self.assertEqual(self.relabel(every, {"Debrid": 1, "D": 2, "Usenet": 4, "U": 3, "Other": 5, "O": 6}), {"D": 2, "U": 4, "O": 6})
+        # One source's name can be another's usual label.
+        self.assertEqual(self.relabel("debrid=Usenet,usenet=Debrid", {"Debrid": 1, "Usenet": 2}), {"Debrid": 1, "Usenet": 2})
+
+    def test_mixed_sources_in_any_order(self):
+        names = "debrid=D,a.nas.internal=Mine,b.nas.internal=Mine,other=Rest"
+        by = {"c.nas.internal": 200, "a.nas.internal": 40, "Debrid": 100, "192.0.2.7": 30, "b.nas.internal": 50, "Mine": 70, "2001:db8::7": 20, "Other": 90, "D": 80, "Rest": 10}
+        # a and b are separate sources: 90, more than the 70 that may hold them already. The same for the three hosts without a name.
+        self.assertEqual(self.relabel(names, by), {"D": 100, "Mine": 90, "Rest": 250})
+        self.assertEqual(self.relabel("debrid=Shared,a.nas.internal=Shared", {"Debrid": 100, "a.nas.internal": 40, "Shared": 120}), {"Shared": 140})
+
+    def test_labels_that_may_be_an_earlier_name_are_left_out(self):
+        self.assertEqual(self.relabel("debrid=New", {"zzmark Old": 100, "New": 100}), {"New": 100})
+        self.assertEqual(self.relabel("debrid=New", {"zzmark": 100, "nas.internal": 5}), {"Other": 5})
+        self.assertEqual(self.relabel("", {"zzmark": 100}), {})
+
+    def test_streams_by_start_day_may_exceed_what_was_served_that_day(self):
+        # A long stream started on this day and was mostly served on the next: that isn't a mistake to cut off.
+        day = self.DAYS[1][0]
+        self.assertEqual(self.relabel("", {"nas.internal": 900, "Usenet": 300}, day), {"Other": 900, "Usenet": 300})
+
+    def test_the_first_reading_after_a_renaming_counts_nothing_twice(self):
+        path = "/api/v1/dashboard/streams/history?limit=500&offset=0"
+        entry = {"id": "x", "bytesServed": 2**30, "startedAt": "NOW-1h", "endedAt": "NOW"}
+        entries = ANSWERS[path]["entries"] + [{**entry, "transport": "usenet"}, {**entry, "transport": "proxy", "displayUrl": ""}, {**entry, "transport": "proxy", "displayUrl": "https://nas.internal/x"}]
+        new = "debrid=New debrid,usenet=New usenet,other=New other"
+        with unittest.mock.patch.dict(ANSWERS, {path: {"entries": entries}}):
+            lf.HIDE, lf.SOURCE_NAMES = True, lf.parse_names(new)
+            lf.poll()
+            want = {t: dict(by) for t, by in lf.split.items()}
+            self.assertEqual(sum(by.get("New other", 0) for by in want.values()), 5 * 2**30 + 10)
+            # Without names, under other names, and under the new names before the setting was on.
+            for hide in (False, True):
+                for before in ("", "debrid=Old debrid,usenet=Old usenet,other=Old other,nas.internal=zzmark", new):
+                    os.remove(lf.DATA_FILE) if os.path.exists(lf.DATA_FILE) else None
+                    lf.split.clear()
+                    lf.daily.clear()
+                    lf._cache.clear()
+                    lf.HIDE, lf.SOURCE_NAMES = hide, lf.parse_names(before)
+                    lf.poll()
+                    # What the day served is what its streams served here, so anything more in the split is a duplicate.
+                    lf.merge_daily([[t, sum(by.values())] for t, by in want.items()])
+                    totals = sorted(lf.daily.items())
+                    lf.save()
+                    lf.SOURCE_NAMES = lf.parse_names(new)
+                    self.start()
+                    for t, by in lf.split.items():
+                        for name, b in by.items():
+                            self.assertLessEqual(b, want[t].get(name, 0), (hide, before, name))
+                    lf._cache.clear()
+                    lf.poll()
+                    shown = json.loads(self.get("/api/daily")[1])
+                    self.assertEqual({int(t): by for t, by in shown["split"].items()}, want, (hide, before))
+                    self.assertEqual([tuple(d) for d in shown["days"]], totals)
+                    self.api()
+
+    def test_hosts_without_a_name_are_other_while_hidden(self):
+        url = "https://nas.internal/x"
+        self.assertEqual(lf.source_of("proxy", url), "nas.internal")
+        lf.HIDE = True
+        self.assertEqual([lf.source_of("proxy", u) for u in (url, "https://addon.nas.internal/x", "https://x/debrid/playback/x", "")], ["Other", "My addon", "My debrid", "Other"])
+        self.assertEqual(lf.source_of("usenet", url), "Usenet")
+
+    def test_malformed_files(self):
+        for bad in ("{zzmark half", "", '"zzmark"', '["zzmark"]', "[" * 200000):
+            self.write(bad)
+            self.start()
+            self.assertEqual(list(self.files()), ["state.json"])
+            self.clean(self.files()["state.json"])
+            self.api()
+        for over in ({"events": "zzmark"}, {"events": [{"t": "zzmark", "text": "AIOStreams feed is back"}]}, {"viewers": ["zzmark"]}, {"viewers": {"0123456789": "zzmark"}},
+                     {"viewers": {"0123456789": {"requests": "zzmark"}}}, {"history": [["zzmark", "zzmark"]]}, {"daily": self.DAYS + [["zzmark", 5], "zzmark"]},
+                     {"split": {"zzmark": {"zzmark": 5}, str(self.DAYS[0][0]): "zzmark"}}, {"hidden": True}, {"hidden": "zzmark"}):
+            self.write(self.old(**over))
+            self.start()
+            self.assertEqual(list(self.files()), ["state.json"], over)
+            self.clean(self.files()["state.json"])
+            self.assertEqual(json.loads(self.files()["state.json"])["daily"], self.DAYS, over)
+            self.api()
+
+    def test_a_failed_write_keeps_the_file_and_shows_nothing(self):
+        for target in ("replace", "fsync"):
+            self.said.clear()
+            self.write(self.old())
+            before = self.files()
+            with unittest.mock.patch.object(lf.os, target, side_effect=OSError(28, "zzmark", "zzmark")):
+                self.start()
+                self.api()
+                # Nothing half done: the old file is whole, and no copy is left beside it.
+                self.assertEqual(self.files(), before)
+                self.assertEqual(len([s for s in self.said if "couldn't be cleaned" in s and "state.json" in s]), 1, self.said)
+                lf.clean_saved()
+                self.assertEqual(len([s for s in self.said if "couldn't be cleaned" in s]), 1)
+            # The next save, without a restart.
+            lf.clean_saved()
+            self.clean(self.files()["state.json"])
+            self.assertIn("cleaned of viewer data now", self.said[-1])
+            saved = json.loads(self.files()["state.json"])["daily"]
+            for d in self.DAYS:
+                self.assertIn(d, saved)
+
+    def test_side_files_that_cannot_be_removed_are_reported(self):
+        self.write(self.old())
+        self.write("zzmark", ".bad")
+        real = os.remove
+
+        def refuse(path):
+            if path.endswith(".bad"):
+                raise PermissionError(13, "zzmark", path)
+            real(path)
+        with unittest.mock.patch.object(lf.os, "remove", refuse):
+            self.start()
+            self.api()
+        self.clean(self.files()["state.json"])
+        self.assertEqual(len([x for x in self.said if "state.json.bad (PermissionError)" in x]), 1, self.said)
+        self.start()
+        self.assertEqual(list(self.files()), ["state.json"])
+
+    def test_a_file_that_cannot_be_read_is_not_replaced(self):
+        self.write(self.old())
+        before = self.files()
+        with unittest.mock.patch("builtins.open", side_effect=PermissionError(13, "zzmark")):
+            self.start()
+        self.assertFalse(lf.save())
+        self.assertEqual(self.files(), before)
+        self.assertIn("couldn't be cleaned", self.said[-1])
+        self.api()
+        self.start()
+        self.assertEqual(json.loads(self.files()["state.json"])["daily"], self.DAYS)
+        self.clean(self.files()["state.json"])
+
+    def test_a_stale_tmp_that_is_a_link_leaves_its_target_alone(self):
+        other = os.path.join(self.data.name, "other.txt")
+        for action in (self.start, lf.save):
+            self.write(self.old())
+            with open(other, "w") as f:
+                f.write("keep me")
+            os.link(other, lf.DATA_FILE + ".tmp")
+            action()
+            self.assertEqual(self.files()["other.txt"], "keep me")
+            self.assertFalse(os.path.samefile(other, lf.DATA_FILE))
+            os.remove(other)
+
+    def test_without_the_setting_everything_stays(self):
+        old = self.old()
+        self.write(old)
+        lf.load()
+        lf.save()
+        saved = json.loads(self.files()["state.json"])
+        self.assertEqual([saved[k] for k in ("events", "viewers", "split", "daily")], [old[k] for k in ("events", "viewers", "split", "daily")])
 
 
 class Page(PageBase):
@@ -522,13 +814,34 @@ class Page(PageBase):
     def test_password_covers_everything_except_health(self):
         lf.PAGE_PASSWORD = "open sesame"
         for path in ("/", "/api/state", "/api/daily", "/flags/no.svg"):
-            self.assertEqual(self.get(path)[0], 401, path)
+            self.assertEqual(self.get(path, None)[0], 401, path)
             self.assertEqual(self.get(path, "wrong")[0], 401, path)
             self.assertEqual(self.get(path, "open sesame")[0], 200, path)
-        self.assertEqual(self.get("/health")[0], 200)
-        self.assertEqual(self.get("/manifest.webmanifest")[0], 200)
-        self.assertEqual(self.get(lf.ICONS[0])[0], 200)
-        self.assertIn("Basic", self.get("/")[2]["WWW-Authenticate"])
+        self.assertEqual(self.get("/health", None)[0], 200)
+        self.assertEqual(self.get("/manifest.webmanifest", None)[0], 200)
+        self.assertEqual(self.get(lf.ICONS[0], None)[0], 200)
+        self.assertIn("Basic", self.get("/", None)[2]["WWW-Authenticate"])
+
+    def test_nothing_private_opens_without_a_login(self):
+        lf.poll()
+        sensitive = ("/", "/api/state", "/api/daily", "/api/torbox/state", "/api/torbox/link", "/flags/no.svg", "/nothing-here")
+        # An empty password can't get past startup. Should it ever, the page stays shut instead of opening up.
+        for configured in ("page-pw", ""):
+            lf.PAGE_PASSWORD = configured
+            for path in sensitive:
+                for sent in (None, "", "wrong"):
+                    code, body, _h = self.get(path, sent)
+                    self.assertEqual((code, body), (401, b"password required"), (configured, path, sent))
+            self.assertEqual(self.get("/health", None)[:2], (200, b"ok"))
+        lf.PAGE_PASSWORD = "page-pw"
+        self.assertIn(b"203.0.113.5", self.get("/api/state")[1])
+
+    def test_demo_opens_without_a_password(self):
+        lf.DEMO, lf.PAGE_PASSWORD = True, ""
+        for path in ("/", "/api/state", "/api/daily", "/health"):
+            self.assertEqual(self.get(path, None)[0], 200, path)
+        lf.PAGE_PASSWORD = "page-pw"
+        self.assertEqual(self.get("/api/state", None)[0], 401)
 
     def test_page_loads_nothing_from_outside(self):
         body = self.get("/")[1].decode()
@@ -558,6 +871,8 @@ class FakeTorBox(http.server.BaseHTTPRequestHandler):
     bodies = []
     status = 200
     refuse_action = None
+    answer = None
+    torrent = TAB_TORRENT
 
     def reply(self, code, payload):
         body = json.dumps(payload).encode()
@@ -575,7 +890,7 @@ class FakeTorBox(http.server.BaseHTTPRequestHandler):
         if self.headers.get("Authorization") != "Bearer TB-SECRET-KEY" or cls.status != 200:
             return self.reply(cls.status if cls.status != 200 else 403, {"success": False, "detail": "bad token"})
         data = {"/api/user/me": {"plan": 2, "email": "SECRET-EMAIL", "is_subscribed": False, "premium_expires_at": "2027-01-01T00:00:00Z"},
-                "/api/torrents/mylist": TORRENTS + [TAB_TORRENT] if "bypass_cache" in self.path else TORRENTS,
+                "/api/torrents/mylist": TORRENTS + [type(self).torrent] if "bypass_cache" in self.path else TORRENTS,
                 "/api/queued/getqueued": [{"id": 3, "name": "Waiting.Film", "created_at": "2026-11-02T00:00:00Z"}],
                 "/api/torrents/requestdl": "https://dl.example.org/file"}[path]
         self.reply(200, {"success": True, "data": data})
@@ -593,6 +908,11 @@ class FakeTorBox(http.server.BaseHTTPRequestHandler):
         cls.bodies.append(self.rfile.read(n))
         if cls.refuse_action:
             return self.reply(400, {"success": False, "detail": cls.refuse_action})
+        if cls.answer:
+            return self.reply(*cls.answer)
+        if self.path.endswith("/edittorrent") and cls.torrent is not TAB_TORRENT:
+            # As TorBox documents it: what is sent replaces the old value, what is left out stays.
+            cls.torrent.update({k: v for k, v in json.loads(cls.bodies[-1]).items() if k != "torrent_id"})
         self.reply(200, {"success": True, "detail": "Done by TorBox", "data": {"torrent_id": 8}})
 
     def log_message(self, *args):
@@ -690,17 +1010,32 @@ class TorBox(TorBoxBase):
         self.assertEqual(FakeTorBox.seen, [])
 
 
+def bencode(x):
+    if isinstance(x, dict):
+        return b"d" + b"".join(bencode(k) + bencode(v) for k, v in x.items()) + b"e"
+    if isinstance(x, list):
+        return b"l" + b"".join(map(bencode, x)) + b"e"
+    return b"i%de" % x if isinstance(x, int) else b"%d:%s" % (len(x), x)
+
+
+def torrent_bytes(**info):
+    """A small synthetic .torrent. A field given as None is left out."""
+    fields = {b"length": 5, b"name": b"zzmark.mkv", b"piece length": 16384, b"pieces": b"h" * 20, **{k.replace("_", " ").encode(): v for k, v in info.items()}}
+    return bencode({b"announce": b"http://tracker.example.org/announce", b"info": {k: v for k, v in fields.items() if v is not None}})
+
+
 class TorBoxTab(TorBoxBase):
-    """The tab: names, plan and queue to read; TorBox's controls only behind FLOWS_PASSWORD and a custom header."""
+    """The tab: names, plan and queue to read; TorBox's controls only with TORBOX_CONTROLS, the page password and a custom header."""
 
     def setUp(self):
         super().setUp()
+        lf.PAGE_PASSWORD, lf.TORBOX_CONTROLS = "pw2", True
         self.page = lf.Server(("127.0.0.1", 0), lf.Handler)
         threading.Thread(target=self.page.serve_forever, daemon=True).start()
         self.addCleanup(self.page.server_close)
         self.addCleanup(self.page.shutdown)
 
-    def call(self, path, body=None, password=None, header=True):
+    def call(self, path, body=None, password="pw2", header=True):
         req = urllib.request.Request(f"http://127.0.0.1:{self.page.server_address[1]}{path}", data=json.dumps(body).encode() if body is not None else None,
                                      method="POST" if body is not None else "GET", headers={"Content-Type": "application/json"})
         if header:
@@ -720,8 +1055,7 @@ class TorBoxTab(TorBoxBase):
     def test_reads_names_plan_and_queue_but_not_the_key_or_email(self):
         code, s = self.call("/api/torbox/state")
         self.assertEqual(code, 200)
-        self.assertTrue(s["enabled"])
-        self.assertFalse(s["controls"])
+        self.assertTrue(s["enabled"] and s["controls"])
         self.assertIn("Shown.Film.2020.1080p", [t["name"] for t in s["torrents"]])
         self.assertEqual(s["account"]["plan"], "Pro")
         self.assertEqual(s["queued"][0]["name"], "Waiting.Film")
@@ -730,17 +1064,33 @@ class TorBoxTab(TorBoxBase):
             self.assertNotIn(secret, text)
         self.assertTrue(all(m == "GET" for m, _p, _a in FakeTorBox.seen))
 
-    def test_without_a_page_password_the_buttons_do_nothing(self):
-        code, body = self.call("/api/torbox/action", {"op": "delete", "id": 7, "name": "x"})
-        self.assertEqual(code, 403)
-        self.assertIn("FLOWS_PASSWORD", body["error"])
-        self.assertEqual(self.call("/api/torbox/link?t=7&f=0")[0], 403)
-        self.assertFalse([s for s in FakeTorBox.seen if s[0] != "GET"])
+    def test_a_page_password_alone_does_not_turn_on_the_controls(self):
+        lf.TORBOX_CONTROLS = False
+        with unittest.mock.patch.object(lf, "torbox_get") as read, unittest.mock.patch.object(lf, "torbox_send") as send:
+            for path, body in [("/api/torbox/link", {"torrent": 7, "file": 0})] + [("/api/torbox/action", b) for b in (
+                    {"op": "delete", "id": 7}, {"op": "reannounce", "id": 7}, {"op": "resume", "id": 7}, {"op": "queue_start", "id": 3}, {"op": "queue_delete", "id": 3},
+                    {"op": "rename", "id": 7, "new_name": "x"}, {"op": "add", "magnet": "magnet:?xt=urn:btih:" + "c" * 40})]:
+                code, answer = self.call(path, body)
+                self.assertEqual(code, 403, body)
+                self.assertIn("TORBOX_CONTROLS", answer["error"])
+            read.assert_not_called()
+            send.assert_not_called()
+        self.assertEqual(FakeTorBox.seen, [])
+        # The page learns it from the server, and can still read.
+        code, s = self.call("/api/torbox/state")
+        self.assertEqual((code, s["enabled"], s["controls"]), (200, True, False))
+
+    def test_controls_are_off_by_default(self):
+        code = "import live_flows as lf; lf.TORBOX_KEY = 'x'; lf.PAGE_PASSWORD = 'x'; print(lf.tab_enabled(), lf.tab_controls())"
+        for value, want in ((None, "True False"), ("", "True False"), ("0", "True False"), ("1", "True True")):
+            env = {k: v for k, v in os.environ.items() if k not in ("TORBOX_CONTROLS", "FLOWS_DEMO", "FLOWS_HIDE_VIEWERS")} | ({} if value is None else {"TORBOX_CONTROLS": value})
+            out = subprocess.run([sys.executable, "-B", "-c", code], cwd=APP, env=env, capture_output=True, text=True, check=True)
+            self.assertEqual(out.stdout.strip(), want, value)
 
     def test_buttons_need_the_password_and_the_header(self):
         lf.PAGE_PASSWORD = "pw2"
         self.addCleanup(setattr, lf, "PAGE_PASSWORD", "")
-        self.assertEqual(self.call("/api/torbox/action", {"op": "delete", "id": 7})[0], 401)
+        self.assertEqual(self.call("/api/torbox/action", {"op": "delete", "id": 7}, None)[0], 401)
         self.assertEqual(self.call("/api/torbox/action", {"op": "delete", "id": 7}, "wrong")[0], 401)
         self.assertEqual(self.call("/api/torbox/action", {"op": "delete", "id": 7}, "pw2", header=False)[0], 403)
         self.assertFalse([s for s in FakeTorBox.seen if s[0] != "GET"])
@@ -754,15 +1104,15 @@ class TorBoxTab(TorBoxBase):
         lf.PAGE_PASSWORD = "pw2"
         self.addCleanup(setattr, lf, "PAGE_PASSWORD", "")
         for body in ({"op": "reannounce", "id": 7}, {"op": "resume", "id": 7}, {"op": "queue_start", "id": 3}, {"op": "queue_delete", "id": 3},
-                     {"op": "rename", "id": 7, "new_name": "New.Name", "tags": ["keep"]}, {"op": "add", "magnet": "magnet:?xt=urn:btih:" + "c" * 40}):
+                     {"op": "rename", "id": 7, "new_name": "New.Name"}, {"op": "add", "magnet": "magnet:?xt=urn:btih:" + "c" * 40}):
             self.assertEqual(self.call("/api/torbox/action", body, "pw2")[0], 200, body)
         sent = b"".join(FakeTorBox.bodies)
         self.assertNotIn(b'"all"', sent)
-        self.assertIn(b'"tags": ["keep"]', sent)
+        self.assertNotIn(b'tags', sent)
         writes = {p for m, p, _a in FakeTorBox.seen if m != "GET"}
         self.assertTrue(writes <= {"/api" + w for w in lf.TORBOX_WRITES}, writes)
         for bad in ({"op": "stop_everything", "id": 7}, {"op": "rename", "id": 7, "new_name": ""}, {"op": "add", "magnet": "http://x"}, {"op": "delete", "id": "x"}):
-            self.assertIn(self.call("/api/torbox/action", bad, "pw2")[0], (400, 502), bad)
+            self.assertEqual(self.call("/api/torbox/action", bad, "pw2")[0], 400, bad)
         with self.assertRaises(ValueError):
             lf.torbox_send("POST", "/torrents/controltorrent?all=true", b"{}", "application/json")
         with self.assertRaises(ValueError):
@@ -779,25 +1129,37 @@ class TorBoxTab(TorBoxBase):
         lf.PAGE_PASSWORD = "pw2"
         with unittest.mock.patch.object(lf._opener, "open", cut_off):
             self.assertEqual(self.call("/api/torbox/action", {"op": "delete", "id": 7}, "pw2")[0], 502)
-            self.assertEqual(self.call("/api/torbox/link?t=7&f=0", password="pw2")[0], 502)
+            self.assertEqual(self.call("/api/torbox/link", {"torrent": 7, "file": 0})[0], 502)
 
     def test_add_a_torrent_file(self):
         lf.PAGE_PASSWORD = "pw2"
-        body = {"op": "add", "file": {"name": 'a"\r\nb.torrent', "data": base64.b64encode(b"d4:infoe").decode()}, "only_cached": True, "seed": 9}
+        torrent = torrent_bytes()
+        body = {"op": "add", "magnet": None, "new_name": None, "file": {"name": 'a"[b] é.torrent', "data": base64.b64encode(torrent).decode()}, "only_cached": True, "as_queued": False, "seed": 3}
         self.assertEqual(self.call("/api/torbox/action", body, "pw2")[0], 200)
         sent = FakeTorBox.bodies[-1]
-        self.assertIn(b'filename="ab.torrent"', sent)
-        self.assertIn(b"\r\n\r\nd4:infoe\r\n", sent)
+        self.assertIn('filename="ab é.torrent"'.encode(), sent)
+        self.assertIn(b"\r\n\r\n" + torrent + b"\r\n", sent)
         self.assertIn(b'name="add_only_if_cached"\r\n\r\ntrue', sent)
-        self.assertIn(b'name="seed"\r\n\r\n1\r\n', sent)
-        self.assertEqual(self.call("/api/torbox/action", {"op": "add", "file": {"name": "a", "data": "not base64!"}}, "pw2")[0], 400)
+        self.assertIn(b'name="seed"\r\n\r\n3\r\n', sent)
+        for left_out in (b'name="magnet"', b'name="name"', b'name="as_queued"'):
+            self.assertNotIn(left_out, sent)
 
     def test_download_link(self):
         lf.PAGE_PASSWORD = "pw2"
         self.addCleanup(setattr, lf, "PAGE_PASSWORD", "")
-        code, body = self.call("/api/torbox/link?t=7&f=zip", password="pw2")
+        ask = {"torrent": "7", "file": "zip"}
+        # No login, a wrong one, no custom header, and the old GET: none of them reach TorBox.
+        self.assertEqual(self.call("/api/torbox/link", ask, None)[0], 401)
+        self.assertEqual(self.call("/api/torbox/link", ask, "wrong")[0], 401)
+        self.assertEqual(self.call("/api/torbox/link", ask, header=False)[0], 403)
+        self.assertEqual(self.call("/api/torbox/link?t=7&f=zip")[0], 404)
+        self.assertEqual(FakeTorBox.seen, [])
+        code, body = self.call("/api/torbox/link", ask)
         self.assertEqual((code, body["url"]), (200, "https://dl.example.org/file"))
         self.assertIn("zip_link=true", FakeTorBox.seen[-1][1])
+        self.assertNotIn("TB-SECRET-KEY", json.dumps(body))
+        self.assertEqual(self.call("/api/torbox/link", {"torrent": "7", "file": "0"})[0], 200)
+        self.assertIn("file_id=0", FakeTorBox.seen[-1][1])
 
     def test_hide_viewers_means_no_tab(self):
         lf.HIDE = True
@@ -971,18 +1333,102 @@ class Startup(Base):
             lf.AIO_URL = url
             self.assertIsNone(lf.config_problem(), url)
 
+    def test_a_page_password_is_required(self):
+        for empty in ("", "   "):
+            lf.PAGE_PASSWORD = empty
+            self.assertIn("Missing FLOWS_PASSWORD", lf.config_problem())
+        lf.DEMO = True
+        self.assertIsNone(lf.config_problem())
+
+    def test_plain_http_has_to_be_allowed(self):
+        lf.AIO_ALLOW_HTTP = False
+        for url in ("http://aiostreams:3000", "HTTP://aiostreams:3000", "http://127.0.0.1:3000"):
+            lf.AIO_URL = url
+            self.assertIn("AIOSTREAMS_ALLOW_HTTP", lf.config_problem() or "", url)
+        lf.AIO_URL = "https://aio.example.org"
+        self.assertIsNone(lf.config_problem())
+        lf.AIO_ALLOW_HTTP, lf.AIO_URL = True, "http://aiostreams:3000"
+        self.assertIsNone(lf.config_problem())
+
+    def test_bad_settings_stop_the_program_without_showing_them(self):
+        good = {"AIOSTREAMS_URL": "https://aio.example.org", "AIOSTREAMS_USER": "SYNTH-USER", "AIOSTREAMS_PASSWORD": "SYNTH-PASS", "FLOWS_PASSWORD": "SYNTH-PAGE"}
+        clean = {k: v for k, v in os.environ.items() if not k.startswith(("AIOSTREAMS_", "FLOWS_", "TORBOX_"))}
+        for change, want in (({"FLOWS_PASSWORD": ""}, "Missing FLOWS_PASSWORD"), ({"AIOSTREAMS_URL": "http://aiostreams:3000"}, "AIOSTREAMS_ALLOW_HTTP"),
+                             ({"AIOSTREAMS_URL": "https://SYNTH-USER:SYNTH-PASS@aio.example.org"}, "must not contain a login"),
+                             ({"AIOSTREAMS_URL": "https://SYNTH-USER:SYNTH/PASS@aio.example.org"}, "full address")):
+            out = subprocess.run([sys.executable, "-B", "live_flows.py"], cwd=APP, env={**clean, **good, **change}, capture_output=True, text=True, timeout=20)
+            self.assertEqual(out.returncode, 1, change)
+            self.assertIn(want, out.stderr)
+            self.assertNotIn("SYNTH", out.stdout + out.stderr)
+
+    def test_compose_asks_for_what_is_required(self):
+        with open(os.path.join(ROOT, "compose.yaml"), encoding="utf-8") as f:
+            compose = f.read()
+        for name in ("AIOSTREAMS_URL", "AIOSTREAMS_USER", "AIOSTREAMS_PASSWORD", "FLOWS_PASSWORD"):
+            self.assertIn(f"{name}: ${{{name}:?", compose)
+        for name in ("AIOSTREAMS_ALLOW_HTTP", "TORBOX_CONTROLS"):
+            self.assertIn(f"{name}: ${{{name}:-}}", compose)
+        self.assertEqual(re.findall(r'- "(.*:8300)"', compose), ["127.0.0.1:8300:8300"])
+
     def test_warns_when_open_to_the_network(self):
+        lf.PAGE_PASSWORD = ""
         with unittest.mock.patch.dict(os.environ, {"FLOWS_IN_CONTAINER": ""}), unittest.mock.patch.object(lf, "BIND", "0.0.0.0"):
             self.assertTrue(lf.open_to_network())
-            lf.PAGE_PASSWORD = "pw"
+            lf.PAGE_PASSWORD = "pw"  # still sent in plain text
+            for bind in ("0.0.0.0", "::", "192.0.2.10", "flows.example.org"):
+                lf.BIND = bind
+                self.assertTrue(lf.open_to_network(), bind)
+            lf.DEMO = True
             self.assertFalse(lf.open_to_network())
-            lf.PAGE_PASSWORD = ""
+            lf.DEMO = False
             os.environ["FLOWS_IN_CONTAINER"] = "1"
             self.assertFalse(lf.open_to_network())
             os.environ["FLOWS_IN_CONTAINER"] = ""
             for bind in ("127.0.0.1", "::1", "localhost"):
                 lf.BIND = bind
                 self.assertFalse(lf.open_to_network(), bind)
+
+    def run_program(self, **env):
+        """The real program up to where it would open its port, so nothing listens on the network during the tests."""
+        code = ("import runpy, socketserver, sys\ndef bind(self): print('BIND', self.server_address[0]); sys.stdout.flush(); raise SystemExit(0)\n"
+                "socketserver.TCPServer.server_bind = bind\nimport http.server; http.server.HTTPServer.server_bind = bind\nrunpy.run_path('live_flows.py', run_name='__main__')")
+        clean = {k: v for k, v in os.environ.items() if not k.startswith(("AIOSTREAMS_", "FLOWS_", "TORBOX_"))}
+        good = {"AIOSTREAMS_URL": "https://127.0.0.1:9", "AIOSTREAMS_USER": "SYNTH-USER", "AIOSTREAMS_PASSWORD": "SYNTH-PASS", "FLOWS_PASSWORD": "SYNTH-PAGE", "FLOWS_DATA": self.data.name}
+        out = subprocess.run([sys.executable, "-B", "-c", code], cwd=APP, env={**clean, **good, **env}, capture_output=True, text=True, timeout=20)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertNotIn("SYNTH", out.stdout + out.stderr)
+        return re.search(r"^BIND (.*)$", out.stdout, re.M).group(1), "Warning: other devices can connect over plain HTTP" in out.stdout
+
+    def test_listens_on_this_machine_only_unless_told_otherwise(self):
+        for env, bind, warns in (({}, "127.0.0.1", False), ({"FLOWS_BIND": ""}, "127.0.0.1", False), ({"FLOWS_BIND": "0.0.0.0"}, "0.0.0.0", True),
+                                 ({"FLOWS_BIND": "192.0.2.10"}, "192.0.2.10", True), ({"FLOWS_BIND": "localhost"}, "localhost", False), ({"FLOWS_DEMO": "1"}, "127.0.0.1", False),
+                                 ({"FLOWS_IN_CONTAINER": "1"}, "0.0.0.0", False), ({"FLOWS_IN_CONTAINER": "1", "FLOWS_BIND": "127.0.0.1"}, "127.0.0.1", False)):
+            self.assertEqual(self.run_program(**env), (bind, warns), env)
+
+    def test_the_image_listens_where_docker_can_reach_it(self):
+        with open(os.path.join(ROOT, "Dockerfile"), encoding="utf-8") as f:
+            self.assertRegex(f.read(), r"(?m)^ENV .*\bFLOWS_IN_CONTAINER=1\b")
+
+    def test_install_steps_pair_compose_with_its_image(self):
+        def text(*path):
+            with open(os.path.join(ROOT, *path), encoding="utf-8") as f:
+                return f.read()
+        readme, workflow, changelog = text("README.md"), text(".github", "workflows", "image.yml"), text("CHANGELOG.md")
+        # Git tags have a v, image tags don't.
+        self.assertIn('tags: ["v*"]', workflow)
+        self.assertEqual(release.plan("push", "refs/tags/v0.6.0", "c0", ["v0.5.0", "v0.6.0"]), ("c0", "0.6.0", True))
+        self.assertIn("image: ghcr.io/pbalazs123/aiostreams-live-flows:${FLOWS_VERSION:-latest}", text("compose.yaml"))
+        refs = re.findall(r"raw\.githubusercontent\.com/pbalazs123/aiostreams-live-flows/([^/]+)/", readme)
+        released = {r for r in refs if r != "v0.5.0"}  # the way back
+        self.assertEqual(len(released), 1, refs)
+        version = released.pop()
+        self.assertRegex(version, r"^v\d+\.\d+\.\d+$")
+        self.assertIn(f"`FLOWS_VERSION={version[1:]}`", readme)
+        newest = changelog.split("\n## ")[1]
+        if newest.startswith("Unreleased"):
+            self.assertIn(f"\nFLOWS_VERSION={version[1:]}\n", newest)
+        else:
+            self.assertTrue(newest.startswith(version[1:] + " "), "the README still installs " + version)
 
     def test_log_lines_have_the_time(self):
         with unittest.mock.patch("builtins.print") as out:
@@ -1007,6 +1453,344 @@ class Startup(Base):
             self.assertIn("${" + name, compose, name)
 
 
+class Release(unittest.TestCase):
+    """scripts/release.py and the workflow that uses it, with a made-up image."""
+    real_skopeo = staticmethod(release.skopeo)
+    TAGS = ["v0.5.0", "v0.10.0", "v0.9.1", "v1.0.0-rc1", "vnext", "other"]
+
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+        self.layout, self.out, self.record = (os.path.join(self.dir.name, n) for n in ("layout", "scan", "record"))
+        os.makedirs(os.path.join(self.layout, "blobs", "sha256"))
+        os.makedirs(self.record)
+
+    def put(self, content, **more):
+        data = content if isinstance(content, bytes) else json.dumps(content).encode()
+        digest = hashlib.sha256(data).hexdigest()
+        with open(os.path.join(self.layout, "blobs", "sha256", digest), "wb") as f:
+            f.write(data)
+        return {"digest": "sha256:" + digest, "size": len(data), **more}
+
+    def image(self, platforms=("amd64", "arm64"), images=1, **labels):
+        entries = [self.put({"config": self.put({"for": p, "config": {"Labels": {"org.opencontainers.image." + k: v for k, v in labels.items()}}}), "layers": [self.put(b"shared"), self.put(p.encode())]}, platform={"os": "linux", "architecture": p}) for p in platforms]
+        proof = self.put({"config": self.put({}), "layers": []}, platform={"os": "unknown", "architecture": "unknown"}, annotations={"vnd.docker.reference.type": "attestation-manifest"})
+        index = self.put({"manifests": [*entries, proof]})
+        with open(os.path.join(self.layout, "index.json"), "w", encoding="utf-8") as f:
+            json.dump({"manifests": [index] * images}, f)
+        return index["digest"], {p: e["digest"] for p, e in zip(platforms, entries)}
+
+    def scan(self, platform, digest, *matches, **more):
+        found = [{"vulnerability": {"id": i, "severity": s, "fix": {"state": "fixed" if fix else "not-fixed", "versions": fix}}, "artifact": {"name": n, "version": v, "type": t}} for i, s, fix, n, v, t in matches]
+        with open(os.path.join(self.record, f"grype-{platform}.json"), "w", encoding="utf-8") as f:
+            json.dump({"matches": found, "source": {"target": {"manifestDigest": digest}}, "distro": {"name": "alpine"},
+                       "descriptor": {"name": "grype", "version": "1", "db": {"status": {"built": "2027-01-02"}}}, **more}, f)
+
+    def report(self):
+        with contextlib.redirect_stdout(io.StringIO()):
+            return release.report(self.layout, self.record)
+
+    def test_what_gets_published(self):
+        for event, ref, want in (("push", "refs/tags/v0.10.0", ("c0", "0.10.0", True)), ("push", "refs/tags/v0.11.0", ("c0", "0.11.0", True)), ("push", "refs/tags/v0.5.1", ("c0", "0.5.1", True)),
+                                 ("schedule", "refs/heads/main", ("refs/tags/v0.10.0", "0.10.0", False)), ("workflow_dispatch", "refs/heads/main", ("refs/tags/v0.10.0", "0.10.0", False)),
+                                 *((event, ref, ("c0", "", False)) for event, ref in (
+                                     ("push", "refs/heads/main"), ("push", "refs/heads/v0.10.0"), ("push", "refs/tags/v1.0.0-rc1"), ("push", "refs/tags/vnext"), ("push", "refs/tags/v1.0.0 latest"),
+                                     ("pull_request", "refs/pull/1/merge"), ("workflow_dispatch", "refs/heads/redesign"), ("workflow_dispatch", "refs/heads/main2"), ("workflow_dispatch", "refs/heads/x/main"),
+                                     ("workflow_dispatch", "refs/tags/v0.5.0"), ("workflow_dispatch", "refs/tags/v0.10.0"), ("workflow_dispatch", "refs/tags/main"), ("schedule", "refs/heads/other")))):
+            self.assertEqual(release.plan(event, ref, "c0", self.TAGS), want, (event, ref))
+        with self.assertRaises(SystemExit):
+            release.plan("schedule", "refs/heads/main", "c0", ["vnext"])
+
+    def registry(self, **tags):
+        """Stands in for skopeo and the registry. tags: what is there already, as the labels of each image."""
+        self.stored, self.calls = {}, []
+        for tag, labels in tags.items():
+            self.stored[tag.replace("_", ".").removeprefix("v")] = (self.image(**labels)[0], labels)
+
+        def skopeo(*args):
+            self.calls.append(args)
+            tag = args[-1].rpartition(":")[2]
+            if args[0] == "copy":
+                self.assertEqual(args[1:4], ("--all", "--preserve-digests", "oci:" + self.layout))
+                digest, found = release.platforms(self.layout)
+                config = release.read(release.blob(self.layout, release.read(release.blob(self.layout, found["amd64"]["digest"]))["config"]["digest"]))
+                self.stored[tag] = (digest, {k.rpartition(".")[2]: v for k, v in config["config"]["Labels"].items()})
+                return b""
+            if args[0] == "list-tags":
+                return json.dumps({"Tags": list(self.stored)}).encode()
+            digest, labels = self.stored[tag]
+            if "--raw" in args:
+                with open(release.blob(self.layout, digest), "rb") as f:
+                    return f.read()
+            self.assertIn("--config", args)
+            return json.dumps({"config": {"Labels": {"org.opencontainers.image." + k: v for k, v in labels.items()}}}).encode()
+        patch = unittest.mock.patch.object(release, "skopeo", skopeo)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def publish(self, version, built, numbered=True):
+        """One run of the publish job. Returns the digest of its image."""
+        digest, _ = self.image(version=version, created=built)
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            release.publish(self.layout, digest, "registry.example.org/flows", version, numbered)
+        self.said = out.getvalue()
+        return digest
+
+    def tags(self):
+        return {tag: digest for tag, (digest, _labels) in self.stored.items()}
+
+    def test_a_late_run_never_moves_latest_back(self):
+        old, new = {"version": "0.9.0", "created": "2027-01-01T00:00:00Z"}, "2027-01-03T10:00:00Z"
+        # 0.10.0 is out first. Then the runs that started before it finish: an older tag, a monthly rebuild and one by hand, built earlier or later.
+        self.registry(v0_9_0=old, latest=old)
+        newest = self.publish("0.10.0", new)
+        self.assertEqual((self.tags()["0.10.0"], self.tags()["latest"]), (newest, newest))
+        for version, built in (("0.9.1", "2027-01-03T09:00:00Z"), ("0.9.2", "2027-01-03T11:00:00Z")):
+            late = self.publish(version, built)
+            self.assertEqual((self.tags()[version], self.tags()["latest"]), (late, newest))
+            self.assertIn("`latest` stays as it is: 0.10.0 is published", self.said)
+            before = self.tags()
+            self.publish("0.9.0", built, numbered=False)
+            self.assertEqual(self.tags(), before)
+        # In the other order both end up right too.
+        self.registry(v0_9_0=old, latest=old)
+        late = self.publish("0.9.1", "2027-01-03T11:00:00Z")
+        self.assertEqual(self.tags()["latest"], late)
+        newest = self.publish("0.10.0", new)
+        self.assertEqual((self.tags()["0.9.1"], self.tags()["0.10.0"], self.tags()["latest"]), (late, newest, newest))
+
+    def test_rebuilds_of_one_release_keep_the_latest_build(self):
+        self.registry()
+        release_image = self.publish("0.10.0", "2027-01-03T10:00:00Z")
+        rebuilt = self.publish("0.10.0", "2027-02-03T05:00:00Z", numbered=False)
+        self.assertEqual(self.tags(), {"0.10.0": release_image, "latest": rebuilt})
+        self.publish("0.10.0", "2027-02-03T04:00:00Z", numbered=False)
+        self.assertEqual(self.tags(), {"0.10.0": release_image, "latest": rebuilt})
+        self.assertIn("later build of 0.10.0", self.said)
+        # The same file again, as when the job is repeated.
+        self.assertEqual(self.publish("0.10.0", "2027-02-03T05:00:00Z", numbered=False), self.tags()["latest"])
+        # A rebuild of an older release can be younger than the newer release.
+        newest = self.publish("0.11.0", "2027-02-03T03:00:00Z")
+        self.assertEqual(self.tags()["latest"], newest)
+
+    def test_latest_is_checked_right_before_it_moves(self):
+        self.registry(latest={"version": "latest"})  # older rebuilds didn't say their version
+        self.publish("0.10.0", "2027-01-03T10:00:00Z")
+        self.assertEqual([next(a for a in c if a in ("copy", "list-tags", "inspect")) + ":" + c[-1].rpartition(":")[2] * ("list-tags" not in c) for c in self.calls],
+                         ["list-tags:", "copy:0.10.0", "inspect:0.10.0", "list-tags:", "inspect:latest", "copy:latest", "inspect:latest"])
+        # latest alone can also say that a newer release is out.
+        self.registry(latest={"version": "0.11.0", "created": "2027-01-01T00:00:00Z"})
+        self.publish("0.10.0", "2027-01-03T10:00:00Z")
+        self.assertEqual(self.stored["latest"][1]["version"], "0.11.0")
+        self.assertIn("it is 0.11.0", self.said)
+
+    def test_only_the_expected_image_is_published(self):
+        self.registry()
+        for labels, asked in (({"version": "0.9.0", "created": "2027-01-03T10:00:00Z"}, "0.10.0"), ({"version": "unreleased", "created": "2027-01-03T10:00:00Z"}, "unreleased"), ({"version": "0.10.0"}, "0.10.0"), ({}, "0.10.0")):
+            digest, each = self.image(**labels)
+            with self.assertRaises(SystemExit, msg=labels):
+                release.publish(self.layout, digest, "registry.example.org/flows", asked, True)
+        self.assertEqual(release.platforms(self.layout, digest)[1]["arm64"]["digest"], each["arm64"])
+        other, _ = self.image(version="0.10.0", created="2027-01-03T10:00:00Z")
+        with self.assertRaises(SystemExit):
+            release.publish(self.layout, digest, "registry.example.org/flows", "0.10.0", True)
+        self.assertEqual(self.calls, [])
+        # The registry has something else after the copy.
+        with self.assertRaisesRegex(SystemExit, "in the registry, not"), unittest.mock.patch.object(release, "skopeo", lambda *a: b'{"Tags": []}' if a[0] == "list-tags" else b"something else"):
+            release.publish(self.layout, other, "registry.example.org/flows", "0.10.0", True)
+
+    def copied(self):
+        return [c[-1].rpartition(":")[2] for c in self.calls if c[0] == "copy"]
+
+    def failing(self, *words):
+        """The registry as it is, but the command with these words fails."""
+        real = release.skopeo
+
+        def skopeo(*args):
+            if all(any(w in a for a in args) for w in words):
+                sys.exit("registry error")
+            return real(*args)
+        return unittest.mock.patch.object(release, "skopeo", skopeo)
+
+    def test_a_missing_numbered_tag_is_published(self):
+        old = {"version": "0.9.0", "created": "2027-01-01T00:00:00Z"}
+        self.registry(v0_9_0=old, latest=old)
+        digest = self.publish("0.10.0", "2027-01-03T10:00:00Z")
+        self.assertEqual((self.copied(), self.tags()["0.10.0"], self.tags()["latest"]), (["0.10.0", "latest"], digest, digest))
+
+    def test_a_retry_after_latest_was_not_written_finishes_the_release(self):
+        old, built = {"version": "0.9.0", "created": "2027-01-01T00:00:00Z"}, "2027-01-03T10:00:00Z"
+        for step in (("copy", ":latest"), ("inspect", "--config")):
+            self.registry(v0_9_0=old, latest=old)
+            before = self.tags()
+            with self.failing(*step), self.assertRaisesRegex(SystemExit, "registry error"):
+                self.publish("0.10.0", built)
+            self.assertEqual({**self.tags(), "0.10.0": None}, {**before, "0.10.0": None})
+            self.calls.clear()
+            digest = self.publish("0.10.0", built)
+            self.assertEqual((self.copied(), self.tags()["0.10.0"], self.tags()["latest"]), (["latest"], digest, digest))
+            self.assertIn("0.10.0` is already published", self.said)
+        # A retry that comes after a newer release still leaves latest alone.
+        newest = self.publish("0.11.0", "2027-01-04T10:00:00Z")
+        self.calls.clear()
+        self.publish("0.10.0", built)
+        self.assertEqual((self.copied(), self.tags()["latest"]), ([], newest))
+
+    def test_a_numbered_tag_with_other_content_is_never_replaced(self):
+        self.registry()
+        first = self.publish("0.10.0", "2027-01-03T10:00:00Z")
+        for latest in (first, "sha256:older"):
+            self.stored["latest"] = (latest, {"version": "0.9.0"})
+            before = self.tags()
+            self.calls.clear()
+            with self.assertRaisesRegex(SystemExit, f"0.10.0 is already published as {first}.*nothing was changed"):
+                self.publish("0.10.0", "2027-01-03T11:00:00Z")
+            self.assertEqual((self.copied(), self.tags()), ([], before))
+
+    def test_a_registry_error_is_not_a_missing_tag(self):
+        old, built = {"version": "0.9.0", "created": "2027-01-01T00:00:00Z"}, "2027-01-03T10:00:00Z"
+        for step in (("list-tags",), ("inspect", "--raw")):
+            self.registry(v0_9_0=old, latest=old)
+            self.publish("0.10.0", built)
+            before = self.tags()
+            self.calls.clear()
+            with self.failing(*step), self.assertRaisesRegex(SystemExit, "registry error"):
+                self.publish("0.10.0", built)
+            self.assertEqual((self.copied(), self.tags()), ([], before))
+        # The real command: a failure, whatever the reason, stops with a message.
+        with unittest.mock.patch.object(release.subprocess, "run", side_effect=subprocess.CalledProcessError(1, "skopeo")):
+            with self.assertRaisesRegex(SystemExit, "didn't answer as expected: skopeo list-tags docker://x"):
+                self.real_skopeo("list-tags", "docker://x")
+
+    def test_the_scanner_gets_the_parts_that_are_published(self):
+        digest, each = self.image()
+        self.assertEqual(release.split(self.layout, self.out), digest)
+        for p in ("amd64", "arm64"):
+            only, = release.read(os.path.join(self.out, p, "index.json"))["manifests"]
+            self.assertEqual(only["digest"], each[p])
+            manifest = release.read(release.blob(os.path.join(self.out, p), each[p]))
+            for part in (manifest["config"], *manifest["layers"]):
+                release.blob(os.path.join(self.out, p), part["digest"])
+            self.assertEqual(len(os.listdir(os.path.join(self.out, p, "blobs", "sha256"))), 4)
+
+    def test_another_image_than_expected_stops(self):
+        for wrong in ({"platforms": ("amd64",)}, {"platforms": ("amd64", "arm64", "arm")}, {"platforms": ("amd64", "amd64")}, {"images": 2}, {"images": 0}):
+            self.image(**wrong)
+            with self.assertRaises(SystemExit, msg=wrong):
+                release.split(self.layout, self.out)
+        _, each = self.image()
+        with open(os.path.join(self.layout, "blobs", "sha256", each["arm64"][7:]), "ab") as f:
+            f.write(b" ")
+        with self.assertRaises(SystemExit):
+            release.split(self.layout, self.out)
+
+    def test_only_serious_problems_with_a_fix_block(self):
+        _, each = self.image()
+        apk, py = ("busybox", "1.38.0-r9", "apk"), ("python", "3.13.18", "binary")
+        for match, good in ((("CVE-1", "High", ["1.38.0-r13"], *apk), False), (("CVE-1", "Critical", ["1.38.0-r13"], *apk), False), (("CVE-1", "High", [], *apk), True),
+                            (("CVE-1", "Medium", ["1.38.0-r13"], *apk), True), (("CVE-1", "High", ["3.14.11", "3.15.3"], *py), True), (("CVE-1", "High", ["*3.13.19, 3.14.11"], *py), False)):
+            for where in ("amd64", "arm64"):
+                for p in ("amd64", "arm64"):
+                    self.scan(p, each[p], *([match] if p == where else []))
+                self.assertEqual(self.report(), good, (match, where))
+                result = release.read(os.path.join(self.record, "result.json"))
+                self.assertEqual((result["passed"], {p: i["digest"] for p, i in result["platforms"].items()}), (good, each))
+                with open(os.path.join(self.record, "result.md"), encoding="utf-8") as f:
+                    self.assertIn(each[where], f.read())
+
+    def test_a_scan_that_says_nothing_about_the_image_stops(self):
+        _, each = self.image()
+        self.scan("amd64", each["amd64"])
+        for wrong in ({"digest": each["amd64"]}, {"digest": None}, {"digest": each["arm64"], "distro": {}}):
+            self.scan("arm64", **{"digest": None, **wrong})
+            with self.assertRaises(SystemExit, msg=wrong):
+                self.report()
+        os.remove(os.path.join(self.record, "grype-arm64.json"))
+        with self.assertRaises(FileNotFoundError):
+            self.report()
+
+    def test_the_workflow_publishes_only_what_was_scanned(self):
+        with open(os.path.join(ROOT, ".github", "workflows", "image.yml"), encoding="utf-8") as f:
+            workflow = f.read()
+        before, publish = workflow.split("\n  publish:\n")
+        build, smoke = before.split("\n  smoke:\n")
+        for word in ("packages: write", "secrets.", "skopeo", "push: "):
+            self.assertNotIn(word, before)
+        self.assertIn("    needs: [test, image, smoke]\n    if: needs.test.outputs.version != ''\n", publish)
+        self.assertIn("    concurrency:\n      group: publish\n      queue: max\n", publish)
+        self.assertEqual(workflow.count("build-push-action"), 1)
+        # The same file, by the digest from the build, is scanned, run and published.
+        self.assertLess(build.index("dest=image.tar"), build.index("path: image.tar"))
+        for job, command in ((smoke, 'scripts/smoke.sh layout "$DIGEST" "$PLATFORM" source'), (publish, 'scripts/release.py publish layout "$DIGEST"')):
+            self.assertIn("name: image\n", job)
+            self.assertIn("DIGEST: ${{ needs.image.outputs.digest }}", job)
+            self.assertIn("tar -xf image.tar -C layout", job)
+            self.assertIn(command, job)
+        self.assertEqual(re.findall(r"platform: (\w+)\n +runner: (\S+)", smoke), [("amd64", "ubuntu-24.04"), ("arm64", "ubuntu-24.04-arm")])
+        with open(os.path.join(ROOT, "scripts", "smoke.sh"), encoding="utf-8") as f:
+            script = f.read()
+        self.assertIn("image=$registry/flows@$digest\n", script)
+        self.assertNotIn("Dockerfile", script)
+        self.assertNotIn("docker build", script)
+        self.assertLess(before.index("release.py split"), before.index("./grype"))
+        self.assertLess(before.index("./grype"), before.index("release.py report"))
+        self.assertIn("\ndefaults:\n  run:\n    shell: bash\n", before)
+        for used in re.findall(r"uses: (.*)", workflow):
+            self.assertRegex(used, r"^[\w./-]+@[0-9a-f]{40} # v\d")
+
+    def test_the_base_image_is_pinned(self):
+        with open(os.path.join(ROOT, "Dockerfile"), encoding="utf-8") as f:
+            docker = f.read()
+        self.assertEqual(len(re.findall(r"(?m)^FROM ", docker)), 1)
+        self.assertRegex(docker, r"(?m)^FROM python:3\.13-alpine@sha256:[0-9a-f]{64}$")
+        self.assertIn("\nRUN apk upgrade --no-cache\n", docker)
+
+
+@unittest.skipUnless(shutil.which("openssl"), "needs openssl to make a certificate")
+class Https(Base):
+    """The fake AIOStreams behind HTTPS, with a certificate made for this run."""
+
+    def setUp(self):
+        super().setUp()
+        self.cert, key = os.path.join(self.data.name, "cert.pem"), os.path.join(self.data.name, "key.pem")
+        subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2", "-subj", "/CN=live-flows-test", "-addext", "subjectAltName=IP:127.0.0.1",
+                        "-keyout", key, "-out", self.cert], check=True, capture_output=True, env={**os.environ, "MSYS_NO_PATHCONV": "1"})
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain(self.cert, key)
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), FakeAio)
+        server.handle_error = lambda *_a: None  # a refused handshake is expected here
+        server.socket = context.wrap_socket(server.socket, server_side=True)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        self.port, lf.AIO_ALLOW_HTTP = server.server_address[1], False
+        lf.AIO_URL = f"https://127.0.0.1:{self.port}"
+
+    def trust(self):
+        with unittest.mock.patch.dict(os.environ, {"SSL_CERT_FILE": self.cert}):
+            patch = unittest.mock.patch.object(lf, "_opener", lf.make_opener())
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def test_an_untrusted_certificate_gets_no_login(self):
+        self.assertIsNone(lf.config_problem())
+        lf.poll()
+        self.assertEqual(lf.state["viewers"], {"ok": False, "error": lf.UNTRUSTED})
+        self.assertEqual(FakeAio.seen, [])
+
+    def test_a_trusted_certificate_works(self):
+        self.trust()
+        lf.poll()
+        self.assertTrue(lf.state["viewers"]["ok"])
+
+    def test_a_certificate_for_another_name_gets_no_login(self):
+        self.trust()
+        lf.AIO_URL = f"https://localhost:{self.port}"
+        lf.poll()
+        self.assertEqual(lf.state["viewers"]["error"], lf.UNTRUSTED)
+        self.assertEqual(FakeAio.seen, [])
+
+
 class Connections(PageBase):
     """Raw requests, for what urllib won't send."""
 
@@ -1019,25 +1803,27 @@ class Connections(PageBase):
         return int(self.raw(f"GET {path} HTTP/1.1\r\nHost: {host}\r\n\r\n").split()[1])
 
     def test_unknown_host_names_are_refused_without_a_password(self):
+        lf.PAGE_PASSWORD = ""
         for host in ("127.0.0.1:8300", "192.0.2.4", "[2001:db8::1]:8300", "localhost:8300"):
-            self.assertEqual(self.status(host), 200, host)
+            self.assertEqual(self.status(host), 401, host)
         for host in ("evil.example.org", "evil.example.org:8300", "127.0.0.1.example.org", "localhost.example.org"):
             for path in ("/", "/api/state", "/api/daily", "/api/torbox/state"):
                 self.assertEqual(self.status(host, path), 403, host)
         self.assertEqual(self.status("evil.example.org", "/health"), 200)
         lf.HOSTS = {"flows.example.org"}
-        self.assertEqual(self.status("Flows.example.org:443"), 200)
+        self.assertEqual(self.status("Flows.example.org:443"), 401)
         lf.HOSTS, lf.PAGE_PASSWORD = set(), "pw"
         self.assertEqual(self.status("evil.example.org"), 401)
 
     def test_idle_connections_are_closed(self):
-        self.assertEqual(lf.Handler.timeout, 30)
+        self.assertEqual(lf.Handler.timeout, 10)
         with unittest.mock.patch.object(lf.Handler, "timeout", 0.3):
             self.assertEqual(self.raw(""), "")
 
     def test_negative_length_is_refused(self):
         lf.PAGE_PASSWORD = "pw"
         auth = base64.b64encode(b"a:pw").decode()
+        lf.TORBOX_CONTROLS = True
         with unittest.mock.patch.object(lf, "TORBOX_KEY", "x"):
             for length, want in (("-1", 400), ("-5", 400), ("x", 400), (str(9 * 2**20), 413)):
                 got = self.raw(f"POST /api/torbox/action HTTP/1.1\r\nX-Live-Flows: 1\r\nAuthorization: Basic {auth}\r\nContent-Length: {length}\r\n\r\n")
@@ -1054,6 +1840,764 @@ class Connections(PageBase):
         lf.poll()
         s = json.loads(self.get("/api/state")[1])
         self.assertLess(abs(s["now"] - s["updated"]), 5000)
+
+
+class FakeClock:
+    """lf.clock, moved by hand."""
+
+    def __init__(self, test):
+        self.now = 1000.0
+        patch = unittest.mock.patch.object(lf, "clock", lambda: self.now)
+        patch.start()
+        test.addCleanup(patch.stop)
+
+
+def basic(password):
+    return "Basic " + base64.b64encode(b"any:" + password.encode()).decode()
+
+
+class Capacity(Base):
+    """How many requests are handled at once, and that room always comes back."""
+
+    def setUp(self):
+        super().setUp()
+        self.go, self.said = threading.Event(), []
+        self.addCleanup(self.go.set)
+        patch = unittest.mock.patch.object(lf, "log", self.said.append)
+        patch.start()
+        self.addCleanup(patch.stop)
+        test = self
+
+        class Slow(lf.Handler):
+            def do_GET(self):
+                if self.path == "/fail":
+                    raise RuntimeError("zzmark")
+                if self.path == "/slow":
+                    test.go.wait(20)
+                super().do_GET()
+        self.server = lf.Server(("127.0.0.1", 0), Slow, handlers=2, spare=1)
+        self.loop = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.loop.start()
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.shutdown)
+
+    def open(self, path=None):
+        c = socket.create_connection(self.server.server_address, timeout=10)
+        self.addCleanup(c.close)
+        if path:
+            c.sendall(f"GET {path} HTTP/1.0\r\nAuthorization: {basic('page-pw')}\r\n\r\n".encode())
+        return c
+
+    def ask(self, path):
+        return self.open(path).makefile("rb").read().decode()
+
+    def free(self, *want):
+        """Wait until this many handlers and spare ones are free."""
+        end = time.monotonic() + 10
+        while (found := tuple(slots._value for slots, _h in self.server.room)) != want and time.monotonic() < end:
+            time.sleep(0.005)
+        self.assertEqual(found, want)
+
+    def test_when_full_only_health_is_answered(self):
+        self.free(2, 1)
+        slow = [self.open("/slow"), self.open("/slow")]
+        self.free(0, 1)
+        got = self.ask("/api/state")
+        self.assertIn(" 503 ", got.split("\n")[0])
+        self.assertIn("Retry-After: 2", got)
+        self.free(0, 1)
+        self.assertTrue(self.ask("/health").endswith("ok"))
+        self.free(0, 1)
+        # The spare one taken too: closed at once, and no thread started for it.
+        silent = self.open()
+        self.free(0, 0)
+        with unittest.mock.patch.object(lf.threading, "Thread", side_effect=AssertionError("a thread was started")):
+            with self.open() as c:
+                try:
+                    self.assertIn(b" 503 ", c.recv(1000) or b" 503 ")
+                except ConnectionError:
+                    pass
+        silent.close()
+        self.go.set()
+        for c in slow:
+            self.assertIn(b"404", c.makefile("rb").readline())
+        self.free(2, 1)
+        self.assertIn(" 200 ", self.ask("/api/state").split("\n")[0])
+
+    def test_room_comes_back_after_errors_and_disconnects(self):
+        for _ in range(5):
+            self.ask("/fail")
+            self.open().close()
+            c = self.open("/api/state")
+            c.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, b"\x01\x00\x00\x00" if os.name == "nt" else b"\x01\0\0\0\0\0\0\0")
+            c.close()
+            self.free(2, 1)
+        self.assertEqual(self.said, ["A request failed: RuntimeError"])  # once a minute, without its text
+
+    def test_room_comes_back_when_no_thread_can_start(self):
+        with unittest.mock.patch.object(lf.threading, "Thread", side_effect=RuntimeError("can't start new thread")):
+            for _ in range(4):
+                try:
+                    self.ask("/health")
+                except ConnectionError:
+                    pass
+        self.free(2, 1)
+        self.assertTrue(self.ask("/health").endswith("ok"))
+
+    def test_stops_while_full(self):
+        held = [self.open("/slow"), self.open("/slow"), self.open()]
+        self.free(0, 0)
+        started = time.monotonic()
+        self.server.shutdown()
+        self.server.server_close()
+        self.loop.join(5)
+        self.assertFalse(self.loop.is_alive())
+        self.assertLess(time.monotonic() - started, 5)
+        self.assertFalse(self.go.is_set())
+        del held
+
+    def test_twenty_tabs_fit(self):
+        # Each page asks for one thing at a time every 2 seconds, so this is a much worse moment than usual.
+        server = lf.Server(("127.0.0.1", 0), lf.Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        self.assertEqual([s._value for s, _h in server.room], [64, 8])
+        codes = []
+
+        def tab():
+            for path in ("/", "/api/state", "/api/daily"):
+                req = urllib.request.Request(f"http://127.0.0.1:{server.server_address[1]}{path}", headers={"Authorization": basic("page-pw")})
+                with urllib.request.urlopen(req, timeout=10) as r:
+                    codes.append((r.status, len(r.read()) > 0))
+        tabs = [threading.Thread(target=tab) for _ in range(20)]
+        for t in tabs:
+            t.start()
+        for t in tabs:
+            t.join()
+        self.assertEqual(codes, [(200, True)] * 60)
+
+    def test_a_request_that_trickles_in_ends_in_time(self):
+        now = FakeClock(self)
+
+        class Trickle:
+            reads = 0
+
+            def settimeout(self, seconds):
+                self.left = seconds
+
+            def readinto(self, buffer):
+                self.reads += 1
+                now.now += 3
+                buffer[:1] = b"x"
+                return 1
+
+            def close(self):
+                self.closed = True
+        raw = Trickle()
+        reader = lf.Deadline(raw, raw, 10)
+        with self.assertRaises(TimeoutError):
+            for _ in range(20):
+                reader.readinto(bytearray(10))
+        self.assertEqual((raw.reads, raw.left), (4, 1))  # after 0, 3, 6 and 9 seconds, and never for longer than what is left
+        reader.close()
+        self.assertTrue(raw.closed)
+
+
+class Logins(PageBase):
+    """Wrong page passwords: counted per address and together."""
+
+    def setUp(self):
+        super().setUp()
+        self.clock, self.said = FakeClock(self), []
+        patch = unittest.mock.patch.object(lf, "log", self.said.append)
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.most, self.window = lf.WRONG_PER_PEER
+
+    def wrong(self, peer, times=1):
+        return [lf.check_login(peer, basic("zzmark")) for _ in range(times)][-1]
+
+    def test_the_page_says_how_long_to_wait(self):
+        for _ in range(self.most):
+            self.assertEqual(self.get("/api/state", "zzmark")[0], 401)
+        for password in ("zzmark", "page-pw"):  # a right one isn't looked at either
+            code, body, headers = self.get("/api/state", password)
+            self.assertEqual((code, headers["Retry-After"], headers["WWW-Authenticate"]), (429, str(self.window), None))
+            self.assertIn("Too many wrong passwords", json.loads(body)["error"])
+        self.clock.now += self.window - 0.5
+        self.assertEqual(self.get("/", "page-pw")[2]["Retry-After"], "1")
+        self.assertEqual(self.get("/health", None)[0], 200)
+        self.assertEqual(self.get("/manifest.webmanifest", None)[0], 200)
+        self.clock.now += 0.5
+        self.assertEqual(self.get("/api/state")[0], 200)
+        self.assertEqual(len(self.said), 1)
+        self.assertNotIn("zzmark", self.said[0])
+        self.assertNotIn("127.0.0.1", self.said[0])
+
+    def test_posts_count_too(self):
+        req = urllib.request.Request(f"http://127.0.0.1:{self.page.server_address[1]}/api/torbox/link", data=b"{}", headers={"Authorization": basic("zzmark"), "X-Live-Flows": "1"})
+        codes = []
+        for _ in range(self.most + 1):
+            with self.assertRaises(urllib.error.HTTPError) as e:
+                urllib.request.urlopen(req, timeout=5)
+            codes.append(e.exception.code)
+            e.exception.close()
+        self.assertEqual(codes, [401] * self.most + [429])
+
+    def test_one_address_does_not_block_another(self):
+        self.wrong("198.51.100.1", self.most)
+        self.assertEqual(self.wrong("198.51.100.1"), (False, self.window))
+        self.assertEqual(lf.check_login("198.51.100.2", basic("page-pw")), (True, 0))
+
+    def test_a_right_password_does_not_clear_the_count(self):
+        self.wrong("198.51.100.1", self.most - 1)
+        self.assertEqual(lf.check_login("198.51.100.1", basic("page-pw")), (True, 0))
+        self.assertEqual(self.wrong("198.51.100.1"), (False, 0))
+        self.assertEqual(lf.check_login("198.51.100.1", basic("page-pw")), (False, self.window))
+
+    def test_requests_without_a_password_are_not_guesses(self):
+        for _ in range(3 * self.most):
+            self.assertEqual(lf.check_login("198.51.100.1", ""), (False, 0))
+        self.assertEqual((len(lf._wrong.seen), len(lf._wrong_all.seen)), (0, 0))
+
+    def test_many_addresses_together(self):
+        most, window = lf.WRONG_IN_ALL
+        lf.check_login("192.0.2.1", basic("page-pw"))
+        for i in range(most):
+            self.assertEqual(self.wrong(f"198.51.100.{i}"), (False, 0))
+        self.assertEqual(lf.check_login("203.0.113.9", basic("page-pw")), (False, window))
+        # Who logged in lately isn't locked out by that, but still has a limit of its own.
+        self.assertEqual(lf.check_login("192.0.2.1", basic("page-pw")), (True, 0))
+        self.wrong("192.0.2.1", self.most)
+        self.assertEqual(lf.check_login("192.0.2.1", basic("page-pw")), (False, window))
+        self.clock.now += window
+        self.assertEqual(lf.check_login("203.0.113.9", basic("page-pw")), (True, 0))
+
+    def test_what_is_kept_is_bounded_and_expires(self):
+        limit = lf.Limit(3, 300, 50)
+        for i in range(500):
+            limit.add(i)
+            self.assertLessEqual(len(limit.seen), 50)
+        self.assertEqual(list(limit.seen), list(range(450, 500)))
+        self.clock.now += 301
+        limit.add("new")
+        self.assertEqual(list(limit.seen), ["new"])
+        for i in range(3 * lf.KNOWN_KEPT):
+            lf.check_login(f"k{i}", basic("page-pw"))
+        self.assertEqual(len(lf._known), lf.KNOWN_KEPT)
+        self.clock.now += lf.KNOWN_FOR + 1
+        lf.check_login("new", basic("page-pw"))
+        self.assertEqual(list(lf._known), ["new"])
+        self.assertEqual(lf._wrong.keys, lf.PEERS_KEPT)
+
+    def test_requests_at_the_same_time_get_no_extra_tries(self):
+        looked, start = [], threading.Barrier(50)
+        with unittest.mock.patch.object(lf, "right_password", lambda h: looked.append(h)):
+            def guess():
+                start.wait()
+                lf.check_login("198.51.100.1", "x")
+            threads = [threading.Thread(target=guess) for _ in range(50)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+        self.assertEqual(len(looked), self.most)
+
+    def test_only_a_trusted_proxy_can_name_the_client(self):
+        sent = ["203.0.113.1, 198.51.100.7"]
+        self.assertEqual(lf.peer_of("192.0.2.10", sent), "192.0.2.10")
+        lf.TRUSTED_PROXIES = lf.parse_networks("192.0.2.10, 2001:db8:1::/48")
+        self.assertEqual(lf.peer_of("192.0.2.10", sent), "198.51.100.7")  # the one further left can be made up
+        self.assertEqual(lf.peer_of("192.0.2.10", ["203.0.113.1", "198.51.100.7, 192.0.2.10"]), "198.51.100.7")
+        self.assertEqual(lf.peer_of("::ffff:192.0.2.10", sent), "198.51.100.7")
+        self.assertEqual(lf.peer_of("192.0.2.11", sent), "192.0.2.11")
+        for junk in ([], [""], ["unknown"], ["198.51.100.7, zzmark"]):
+            self.assertEqual(lf.peer_of("192.0.2.10", junk), "192.0.2.10", junk)
+        # One device can use a whole IPv6 /64.
+        self.assertEqual(lf.peer_of("2001:db8:2:3::1"), lf.peer_of("2001:db8:2:3:ffff::9"))
+        self.assertNotEqual(lf.peer_of("2001:db8:2:3::1"), lf.peer_of("2001:db8:2:4::1"))
+        for bad in ("proxy", "192.0.2.300", "0.0.0.0/0", "::/0"):
+            self.assertIsNone(lf.parse_networks(bad), bad)
+        lf.TRUSTED_PROXIES = None
+        self.assertIn("FLOWS_TRUSTED_PROXIES", lf.config_problem())
+
+    def test_a_made_up_header_gets_no_extra_tries(self):
+        def ask(i):
+            req = urllib.request.Request(f"http://127.0.0.1:{self.page.server_address[1]}/api/state", headers={"Authorization": basic("zzmark"), "X-Forwarded-For": f"198.51.100.{i}"})
+            with self.assertRaises(urllib.error.HTTPError) as e:
+                urllib.request.urlopen(req, timeout=5)
+            e.exception.close()
+            return e.exception.code
+        self.assertEqual([ask(i) for i in range(self.most + 1)][-1], 429)
+        lf.TRUSTED_PROXIES = lf.parse_networks("127.0.0.1")
+        self.assertEqual(ask(200), 401)
+
+
+class TorBoxLimits(TorBoxTab):
+    """The budget for changes and links, and one read for many tabs."""
+
+    def setUp(self):
+        super().setUp()
+        self.clock = FakeClock(self)
+
+    def sent(self):
+        return [s for s in FakeTorBox.seen if s[0] != "GET" or "requestdl" in s[1]]
+
+    def test_changes_and_links_share_one_budget(self):
+        most, window = lf.ACTIONS
+        for _ in range(3):  # refused here, so not counted
+            self.assertEqual(self.call("/api/torbox/action", {"op": "nonsense", "id": 7})[0], 400)
+            self.assertEqual(self.call("/api/torbox/action", {"op": "add", "magnet": "x"})[0], 400)
+        for i in range(most):
+            path, body = ("/api/torbox/link", {"torrent": 7, "file": 0}) if i % 2 else ("/api/torbox/action", {"op": "resume", "id": 7})
+            self.assertEqual(self.call(path, body)[0], 200)
+        self.assertEqual(len(self.sent()), most)
+        for path, body in (("/api/torbox/link", {"torrent": 7, "file": 0}), ("/api/torbox/action", {"op": "delete", "id": 7})):
+            code, answer = self.call(path, body)
+            self.assertEqual(code, 429)
+            self.assertIn(f"Try again in {window} seconds", answer["error"])
+        self.assertEqual(len(self.sent()), most)
+        # Reading goes on, and isn't counted.
+        for _ in range(5):
+            lf.forget("tb:mylist", "tb:me", "tb:queued")
+            self.assertIsNone(self.call("/api/torbox/state")[1]["error"])
+        self.clock.now += window
+        self.assertEqual(self.call("/api/torbox/action", {"op": "resume", "id": 7})[0], 200)
+
+    def test_changes_at_the_same_time(self):
+        for _ in range(lf.ACTIONS_AT_ONCE):
+            self.assertTrue(lf._actions.acquire(blocking=False))
+        try:
+            self.assertEqual(self.call("/api/torbox/action", {"op": "resume", "id": 7})[0], 429)
+            self.assertEqual(self.sent(), [])
+        finally:
+            lf._actions.release(lf.ACTIONS_AT_ONCE)
+        # Room comes back whatever happens.
+        with unittest.mock.patch.object(lf, "tab_action", side_effect=[TypeError, lf.TorBoxRefused, lf.TooMuch, OSError, RuntimeError]), unittest.mock.patch.object(lf, "log"):
+            for want in (502, 502, 502, 502, None):
+                try:
+                    self.assertEqual(self.call("/api/torbox/action", {"op": "resume", "id": 7})[0], want)
+                except (http.client.HTTPException, OSError):
+                    self.assertIsNone(want)
+        end = time.monotonic() + 5
+        while lf._actions._value != lf.ACTIONS_AT_ONCE and time.monotonic() < end:
+            time.sleep(0.005)
+        self.assertEqual(lf._actions._value, lf.ACTIONS_AT_ONCE)
+
+    def together(self, fn, n=8):
+        """n callers of cached for one key, all of them there before the read ends."""
+        begun, finish, calls, got = threading.Event(), threading.Event(), [], []
+
+        def read():
+            calls.append(1)
+            begun.set()
+            finish.wait(10)
+            return fn()
+
+        def ask():
+            try:
+                got.append(lf.cached("k", 20, read))
+            except Exception as e:
+                got.append(type(e).__name__)
+        real, waiting = threading.Event.wait, threading.Semaphore(0)
+
+        def wait(event, timeout=None):
+            if event not in (begun, finish):
+                waiting.release()
+            return real(event, timeout)
+        threads = [threading.Thread(target=ask) for _ in range(n)]
+        threads[0].start()
+        begun.wait(10)
+        reading = lf._reading["k"].done
+        reading.wait = lambda timeout=None: wait(reading, timeout)
+        for t in threads[1:]:
+            t.start()
+        for _ in threads[1:]:
+            self.assertTrue(waiting.acquire(timeout=10))
+        return finish, threads, calls, got
+
+    def test_tabs_at_the_same_time_make_one_request(self):
+        for fn, want in ((lambda: 5, 5), (lambda: None, None)):
+            lf._cache.clear()
+            finish, threads, calls, got = self.together(fn)
+            finish.set()
+            for t in threads:
+                t.join(10)
+            self.assertEqual((len(calls), got), (1, [want] * 8))
+            self.assertEqual(lf._reading, {})
+        lf._cache.clear()
+        tabs = [threading.Thread(target=lf.tab_state) for _ in range(10)]
+        FakeTorBox.seen = []
+        for t in tabs:
+            t.start()
+        for t in tabs:
+            t.join(10)
+        self.assertEqual(len(FakeTorBox.seen), 3)  # list, account and queue
+
+    def test_an_error_reaches_all_and_the_next_one_tries_again(self):
+        def fail():
+            raise lf.TorBoxRefused
+        finish, threads, calls, got = self.together(fail)
+        finish.set()
+        for t in threads:
+            t.join(10)
+        self.assertEqual((len(calls), got, lf._reading), (1, ["TorBoxRefused"] * 8, {}))
+        self.assertEqual(lf.cached("k", 20, lambda: "fine"), "fine")
+
+    def test_a_change_during_a_read_is_not_hidden_by_it(self):
+        lf.cached("tb:me", 20, lambda: "account")
+        finish, threads, calls, got = self.together(lambda: "old")
+        with unittest.mock.patch.dict(lf._reading, {"tb:mylist": lf._reading["k"]}):
+            self.assertEqual(self.call("/api/torbox/action", {"op": "delete", "id": 7})[0], 200)
+            self.assertNotIn("tb:mylist", lf._reading)
+        self.assertNotIn("tb:me", lf._cache)
+        lf.forget("k")
+        # Who asks after the change gets a new read, also while the old one is still going, and the old one doesn't replace it.
+        self.assertEqual(lf.cached("k", 20, lambda: "new"), "new")
+        finish.set()
+        for t in threads:
+            t.join(10)
+        self.assertEqual(got, ["old"] * 8)
+        self.assertEqual(lf.cached("k", 20, lambda: self.fail("not kept")), "new")
+
+    def test_a_change_with_a_lost_answer_also_makes_the_next_read_new(self):
+        lf.cached("tb:mylist", 20, lambda: ["old"])
+        with unittest.mock.patch.object(lf._opener, "open", cut_off):
+            self.assertEqual(self.call("/api/torbox/action", {"op": "delete", "id": 7})[0], 502)
+        self.assertNotIn("tb:mylist", lf._cache)
+
+    def test_fresh_answers_are_kept_by_the_clock(self):
+        reads = []
+        for step, want in ((0, 1), (19, 1), (2, 2)):
+            self.clock.now += step
+            lf.cached("k", 20, lambda: reads.append(1) or "x")
+            self.assertEqual(len(reads), want)
+
+
+class TorBoxInput(TorBoxTab):
+    """What the buttons may send. Wrong requests get a 400 before anything is counted or sent."""
+    MAGNET = "magnet:?xt=urn:btih:" + "c" * 40
+
+    def refused(self, path, body):
+        code, answer = self.call(path, body)
+        self.assertEqual(code, 400, str(body)[:200])
+        self.assertEqual(list(answer), ["error"])
+        self.assertNotIn("zzmark", answer["error"])
+        self.assertEqual((FakeTorBox.seen, len(lf._spent.seen), list(lf.events)), ([], 0, []), str(body)[:200])
+        return answer["error"]
+
+    def slots_free(self):
+        """The handler gives its slot back just after the page has its answer."""
+        end = time.monotonic() + 5
+        while lf._actions._value != lf.ACTIONS_AT_ONCE and time.monotonic() < end:
+            time.sleep(0.005)
+        self.assertEqual(lf._actions._value, lf.ACTIONS_AT_ONCE)
+
+    def wrong_ids(self, zero_is_wrong):
+        return [None, True, False, 7.0, 7.5, -1, 2**53, "", " 7", "7 ", "+7", "-7", "07", "7.0", "1e3", "zzmark", "\u0667", "9" * 17, [7], {"id": 7}] + ([0, "0"] if zero_is_wrong else [])
+
+    def test_wrong_ids(self):
+        for bad in self.wrong_ids(True):
+            for op in ("delete", "reannounce", "resume", "queue_start", "queue_delete"):
+                self.refused("/api/torbox/action", {"op": op, "id": bad})
+            self.refused("/api/torbox/action", {"op": "rename", "id": bad, "new_name": "New"})
+            self.refused("/api/torbox/link", {"torrent": bad, "file": "zip"})
+        for bad in self.wrong_ids(False) + ["ZIP", "zip "]:
+            self.refused("/api/torbox/link", {"torrent": 7, "file": bad})
+        self.refused("/api/torbox/link", {"torrent": 7})
+        self.refused("/api/torbox/link", {"file": "zip"})
+        self.slots_free()
+
+    def test_wrong_actions_and_fields(self):
+        for body in ({}, {"id": 7}, {"op": None, "id": 7}, {"op": "zzmark", "id": 7}, {"op": ["delete"], "id": 7}, {"op": {"a": 1}, "id": 7}, {"op": True, "id": 7},
+                     {"op": "delete", "id": 7, "all": True}, {"op": "delete", "id": 7, "new_name": "x"}, {"op": "delete", "id": 7, "name": 5},
+                     {"op": "delete", "id": 7, "name": "x" * 4097}, {"op": "add", "magnet": self.MAGNET, "id": 7}):
+            self.refused("/api/torbox/action", body)
+        self.refused("/api/torbox/link", {"torrent": 7, "file": "zip", "zzmark": 1})
+        for body in ([], "zzmark", 5, None, True):
+            self.refused("/api/torbox/link", [body] if body is None else body)
+            self.refused("/api/torbox/action", [body] if body is None else body)
+        self.slots_free()
+
+    def test_wrong_names(self):
+        good = {"op": "rename", "id": 7, "new_name": "New"}
+        for bad in (None, "", "  ", 5, True, ["x"], "x" * 301, "a\r\nzzmark", "a\x00", "a\x7f", "\ud800"):
+            self.refused("/api/torbox/action", {**good, "new_name": bad})
+            if bad is not None:
+                self.refused("/api/torbox/action", {"op": "add", "magnet": self.MAGNET, "new_name": bad})
+        # A rename takes the ID and the name only, so nothing else of the torrent can be overwritten.
+        for extra in ({"tags": []}, {"tags": ["keep"]}, {"tags": None}, {"alternative_hashes": []}, {"airlocked": False}):
+            self.refused("/api/torbox/action", {**good, **extra})
+        self.assertIn("longer than 199", self.refused("/api/torbox/action", {**good, "new_name": "x" * 200}))
+        for bad in ("x", " x ", "x:", '<>:"/\\|?*', " ?x? ", "\u00fc"):
+            self.assertIn("at least 2", self.refused("/api/torbox/action", {**good, "new_name": bad}))
+        self.slots_free()
+
+    def test_a_rename_leaves_tags_that_changed_since_the_page_loaded(self):
+        torrent = {**TAB_TORRENT, "tags": ["keep"], "airlocked": True}
+        with unittest.mock.patch.object(FakeTorBox, "torrent", torrent):
+            shown = next(t for t in self.call("/api/torbox/state")[1]["torrents"] if t["id"] == 7)
+            self.assertNotIn("tags", shown)
+            torrent["tags"] = ["keep", "added elsewhere"]
+            self.assertEqual(self.call("/api/torbox/action", {"op": "rename", "id": str(shown["id"]), "name": shown["name"], "new_name": "New: name"})[0], 200)
+        self.assertEqual((torrent["name"], torrent["tags"], torrent["airlocked"]), ("New: name", ["keep", "added elsewhere"], True))
+        self.assertEqual(json.loads(FakeTorBox.bodies[-1]), {"torrent_id": 7, "name": "New: name"})
+        self.assertEqual(lf.events[0]["text"], "TorBox: Shown.Film.2020.1080p renamed to New name")
+
+    def test_a_rename_counts_only_when_torbox_says_so(self):
+        for status, answer, want in ((200, {"success": True, "detail": "zzmark"}, 200), (200, {"success": False, "detail": "Name taken"}, 502), (200, {"success": "true"}, 502), (200, {"success": 1}, 502),
+                                     (200, {"success": None}, 502), (200, {}, 502), (200, [True], 502), (400, {"success": False, "error": "NAME_TOO_LONG", "detail": "Name taken"}, 502), (500, {"success": True}, 502)):
+            lf.events.clear()
+            with unittest.mock.patch.object(FakeTorBox, "answer", (status, answer)):
+                code, body = self.call("/api/torbox/action", {"op": "rename", "id": 7, "name": "Old", "new_name": "New"})
+            self.assertEqual(code, want, answer)
+            self.assertEqual([e["text"] for e in lf.events], ["TorBox: Old renamed to New"] if want == 200 else [], answer)
+            if "Name taken" in str(answer):
+                self.assertEqual(body["error"], "Name taken")
+
+    def test_wrong_magnets_and_choices(self):
+        for bad in ("", 5, True, ["x"], "zzmark", "http://example.org/x.torrent", "magnet:", "magnet:?", "magnet:?dn=zzmark", "magnet:?xt=urn:btih:zzmark", "magnet:?xt=urn:btih:" + "c" * 39,
+                    "magnet:?xt=urn:sha1:" + "c" * 40, "magnet:?x=1&" + "a=1&" * 1500 + self.MAGNET[8:], self.MAGNET + "&dn=a\r\nzzmark", self.MAGNET + "&dn=" + "x" * 8000, " " + self.MAGNET):
+            self.refused("/api/torbox/action", {"op": "add", "magnet": bad})
+        for name, values in {"seed": (None, True, 0, 4, 9, 1.0, "1", [1]), "only_cached": (None, 1, 0, "true", []), "as_queued": (None, 1, "false")}.items():
+            for bad in values:
+                self.refused("/api/torbox/action", {"op": "add", "magnet": self.MAGNET, name: bad})
+        file = {"name": "a.torrent", "data": base64.b64encode(torrent_bytes()).decode()}
+        for both in ({}, {"magnet": None, "file": None}, {"magnet": self.MAGNET, "file": file}, {"magnet": "", "file": file}, {"magnet": self.MAGNET, "file": {}}):
+            self.refused("/api/torbox/action", {"op": "add", **both})
+        self.slots_free()
+
+    def test_wrong_files(self):
+        data = base64.b64encode(torrent_bytes()).decode()
+        for bad in ("zzmark", 5, [], {}, {"data": data}, {"name": "a"}, {"name": 5, "data": data}, {"name": "", "data": data}, {"name": "x" * 256, "data": data}, {"name": "a\r\nb", "data": data},
+                    {"name": "a", "data": 5}, {"name": "a", "data": None}, {"name": "a", "data": ""}, {"name": "a", "data": "zzmark!"}, {"name": "a", "data": data[:-1]}, {"name": "a", "data": data + "\n"},
+                    {"name": "a", "data": data, "zzmark": 1}):
+            self.refused("/api/torbox/action", {"op": "add", "file": bad})
+        good = torrent_bytes()
+        for bad in (b"zzmark", b"<html>", b"de", b"le", b"i5e", good[:-1], good + b"\n", good + good, bencode({b"info": 5}), bencode({b"info": {}}), torrent_bytes(name=None), torrent_bytes(piece_length=0),
+                    torrent_bytes(pieces=b"h" * 19), torrent_bytes(pieces=None), torrent_bytes(length=None), torrent_bytes(length=-1), torrent_bytes(files=[{b"length": 1}]), torrent_bytes(length=None, files=[])):
+            self.refused("/api/torbox/action", {"op": "add", "file": {"name": "a", "data": base64.b64encode(bad).decode()}})
+        with unittest.mock.patch.object(lf, "TORRENT_MAX", len(good) - 1):
+            self.assertIn("over 5 MB", self.refused("/api/torbox/action", {"op": "add", "file": {"name": "a", "data": data}}))
+        self.slots_free()
+
+    def test_reading_a_torrent_is_bounded(self):
+        good = torrent_bytes()
+        self.assertEqual(lf.bdecode(good)[b"info"][b"length"], 5)
+        self.assertEqual(lf.bdecode(b"d1:al1:b0:i-5ei0eee"), {b"a": [b"b", b"", -5, 0]})
+        for bad in (b"", b"d", b"d1:a", b"d1:ae", b"di1ei2ee", b"d1:ai1e1:ai2ee", b"d1:ai01ee", b"d1:ai-0ee", b"d1:aiee", b"d1:ai" + b"9" * 21 + b"ee", b"d01:ai1ee", b"d9:ai1ee", b"d99999999:", b"d999999999:", b"d-1:ae",
+                    b"d1:al", b"dlei1ee", b"d1:a" + b"l" * 200000, b"d1:a" + b"l" * 100 + b"e" * 101):
+            with self.assertRaises(lf.BadInput, msg=bad[:30]):
+                lf.bdecode(bad)
+        self.assertTrue(lf.bdecode(b"d1:a" + b"l" * 99 + b"e" * 100))
+        with unittest.mock.patch.object(lf, "TORRENT_ITEMS", 10):
+            lf.bdecode(b"d1:al" + b"i1e" * 7 + b"ee")
+            with self.assertRaises(lf.BadInput):
+                lf.bdecode(b"d1:al" + b"i1e" * 8 + b"ee")
+
+    def test_what_the_page_sends_goes_through_unchanged(self):
+        # IDs come back from the page's HTML as text, and a label can be any name a torrent has.
+        long = ("Ünïcode [x] " * 17)[:199]
+        for body, path, want in (({"op": "delete", "id": "7", "name": "a\nb " + "x" * 400}, "torrents/controltorrent", {"torrent_id": 7, "operation": "delete"}),
+                                 ({"op": "queue_start", "id": "3", "name": "Waiting"}, "queued/controlqueued", {"queued_id": 3, "operation": "start"}),
+                                 ({"op": "rename", "id": "7", "name": "Old", "new_name": long}, "torrents/edittorrent", {"torrent_id": 7, "name": long}),
+                                 ({"op": "rename", "id": 7, "new_name": "ab"}, "torrents/edittorrent", {"torrent_id": 7, "name": "ab"})):
+            code, answer = self.call("/api/torbox/action", body)
+            self.assertEqual(code, 200, answer)
+            self.assertEqual((FakeTorBox.seen[-1][1], json.loads(FakeTorBox.bodies[-1])), ("/api/" + path, want))
+        form = {"op": "add", "new_name": None, "seed": 1, "only_cached": False, "as_queued": False}
+        for magnet in (self.MAGNET + "&dn=Some Film&tr=udp%3A%2F%2Ftracker.example.org%3A80", "magnet:?dn=x&xt=urn:btih:" + "A2" * 16, "magnet:?xt=urn:btmh:1220" + "a" * 64, "magnet:?xt.1=urn:btih:" + "D" * 40):
+            self.assertEqual(self.call("/api/torbox/action", {**form, "magnet": magnet})[0], 200, magnet)
+            self.assertIn(b'name="magnet"\r\n\r\n' + magnet.encode() + b"\r\n", FakeTorBox.bodies[-1])
+        self.assertEqual(self.call("/api/torbox/action", {**form, "magnet": self.MAGNET, "new_name": "My name", "as_queued": True})[0], 200)
+        self.assertIn(b'name="name"\r\n\r\nMy name\r\n', FakeTorBox.bodies[-1])
+        self.assertIn(b'name="as_queued"\r\n\r\ntrue', FakeTorBox.bodies[-1])
+        for torrent in (torrent_bytes(length=None, files=[{b"length": 1, b"path": [b"a"]}]), torrent_bytes(length=0), torrent_bytes(pieces=None, length=None, meta_version=2, file_tree={b"a": {b"": {b"length": 1}}})):
+            self.assertEqual(self.call("/api/torbox/action", {**form, "magnet": None, "file": {"name": "a.torrent", "data": base64.b64encode(torrent).decode()}})[0], 200)
+            self.assertIn(torrent, FakeTorBox.bodies[-1])
+        for ask, want in (({"torrent": "7", "file": "zip"}, "zip_link=true"), ({"torrent": "7", "file": "0"}, "file_id=0"), ({"torrent": 7, "file": 12}, "file_id=12")):
+            self.assertEqual(self.call("/api/torbox/link", ask), (200, {"url": "https://dl.example.org/file"}))
+            self.assertIn(want, FakeTorBox.seen[-1][1])
+
+    def test_wrong_answers_from_torbox_are_a_502(self):
+        class Answered:
+            headers, length = {}, None
+
+            def __init__(self, body):
+                self.body = body
+
+            def read1(self, n):
+                part, self.body = self.body[:n], self.body[n:]
+                return part
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                pass
+        link, change = ("/api/torbox/link", {"torrent": 7, "file": 0}), ("/api/torbox/action", {"op": "delete", "id": 7})
+        cases = [(at, body) for at in (link, change) for body in (b"", b"zzmark", b"[]", b"5", b"null", b"[" * 200000)]
+        cases += [(link, json.dumps({"success": True, "data": d}).encode()) for d in (None, 5, {}, "", "zzmark", "http://dl.example.org/zzmark", "https://", "https://a b/zzmark", "https://dl.example.org/\nzzmark")]
+        cases += [(change, body) for body in (b"{}", b'{"success": "zzmark"}', b'{"success": 1}', b'{"success": false, "detail": {"zzmark": 1}}')]
+        for (path, ask), body in cases:
+            lf._spent.seen.clear()
+            with unittest.mock.patch.object(lf._opener, "open", lambda *_a, **_k: Answered(body)):
+                code, answer = self.call(path, ask)
+            self.assertEqual(code, 502, body[:80])
+            self.assertNotIn("zzmark", json.dumps(answer))
+            self.assertEqual(lf._spent.seen[None][0], 1)  # this one was sent, so it counts
+        self.slots_free()
+
+
+# These reuse TorBoxTab's helpers, not its tests.
+for _name in [n for n in vars(TorBoxTab) if n.startswith("test_")]:
+    for _class in (TorBoxLimits, TorBoxInput):
+        setattr(_class, _name, None)
+del _name, _class  # or the last class would be found twice
+
+
+class Sizes(TorBoxBase):
+    """Answers that are too large, with and without saying so."""
+
+    def setUp(self):
+        super().setUp()
+        self.opened = []
+        for name, size in (("AIO_MAX", 1000), ("TORBOX_MAX", 1000), ("STATUS_MAX", 1000), ("CHANGE_MAX", 1000), ("ERROR_MAX", 200)):
+            patch = unittest.mock.patch.object(lf, name, size)
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def serve(self, body, head="HTTP/1.1 200 OK\r\n"):
+        """Every request gets these raw bytes. Notes every answer that is opened."""
+        class Raw(http.server.BaseHTTPRequestHandler):
+            def answer(self):
+                self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                try:
+                    self.wfile.write(head.encode() + b"\r\n" + body)
+                except OSError:
+                    pass
+            do_GET = do_POST = do_PUT = answer
+
+            def log_message(self, *args):
+                pass
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Raw)
+        server.handle_error = lambda *_a: None
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        base = f"http://127.0.0.1:{server.server_address[1]}"
+        lf.AIO_URL, lf.TORBOX_API, lf.TORBOX_STATUS = base, base, base + "/status"
+        real, opened = lf._opener.open, self.opened
+
+        def note(*args, **kwargs):
+            try:
+                r = real(*args, **kwargs)
+            except urllib.error.HTTPError as e:
+                opened.append(e)
+                raise
+            opened.append(r)
+            return r
+        patch = unittest.mock.patch.object(lf._opener, "open", note)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def closed(self):
+        self.assertTrue(self.opened)
+        self.assertTrue(all(r.fp is None or r.closed for r in self.opened))
+
+    def test_reading_stops_at_the_limit(self):
+        class Endless:
+            headers, length, read = {}, None, 0
+
+            def read1(self, n):
+                n = min(n, 70)
+                self.read += n
+                return b"x" * n
+        r = Endless()
+        with self.assertRaises(lf.TooMuch):
+            lf.read_all(r, 1000)
+        self.assertEqual(r.read, 1001)
+        for declared in ("1001", "9" * 30):
+            r = Endless()
+            r.headers = {"Content-Length": declared}
+            with self.assertRaises(lf.TooMuch):
+                lf.read_all(r, 1000)
+            self.assertEqual(r.read, 0)
+
+    def bodies(self, size):
+        text = json.dumps({"success": True, "data": {"zzmark": "x" * size}}).encode()
+        chunks = b"".join(b"%x\r\n%s\r\n" % (len(text[i:i + 100]), text[i:i + 100]) for i in range(0, len(text), 100)) + b"0\r\n\r\n"
+        ok = "HTTP/1.1 200 OK\r\n"
+        return {"no length": (text, ok), "chunked": (chunks, ok + "Transfer-Encoding: chunked\r\n"), "length": (text, ok + f"Content-Length: {len(text)}\r\n"),
+                "odd length": (text, ok + "Content-Length: many\r\n")}
+
+    def test_answers_within_the_limit_are_whole(self):
+        for name, (body, head) in self.bodies(500).items():
+            self.serve(body, head)
+            self.assertEqual(len(lf.torbox_get("/user/me")["zzmark"]), 500, name)
+
+    def test_too_large_from_every_side(self):
+        for name, (body, head) in self.bodies(5000).items():
+            self.opened.clear()
+            lf._cache.clear()
+            lf.events.clear()
+            lf._problems.clear()
+            lf._aio.update(cookie="aiostreams.session=abc", retry=0, error=None)
+            self.serve(body, head)
+            with unittest.mock.patch.object(lf, "log") as log:
+                lf.poll()
+                lf.poll()
+                self.assertEqual(lf.state["viewers"], {"ok": False, "error": lf.TOO_MUCH}, name)
+                t = lf.torbox_read()
+                self.assertEqual((t["error"], t["status"]), (lf.TORBOX_TOO_MUCH, None), name)
+                self.assertEqual(lf.tab_state()["error"], lf.TORBOX_TOO_MUCH, name)
+                with self.assertRaises(lf.TooMuch):
+                    lf.torbox_send("POST", "/torrents/controltorrent", b"{}", "application/json")
+                said = str(log.call_args_list) + json.dumps(list(lf.events))
+            self.assertNotIn("zzmark", said)
+            self.assertNotIn("127.0.0.1", said)
+            self.assertEqual(len([e for e in lf.events if "status page sent more" in e["text"]]), 1, name)
+            self.closed()
+
+    def test_large_error_answers(self):
+        for status in (400, 401, 404, 500):
+            self.opened.clear()
+            lf._aio.update(cookie="aiostreams.session=abc", retry=0, error=None)
+            self.serve(b'{"detail": "zzmark' + b"x" * 5000 + b'"}', f"HTTP/1.1 {status} No\r\n")
+            self.assertEqual(lf.aio_call("/status")[:2], (status, b""))
+            with self.assertRaises(lf.TorBoxRefused if status == 401 else ValueError):
+                lf.torbox_get("/user/me")
+            with self.assertRaises(urllib.error.HTTPError):
+                lf.torbox_status_page()
+            with self.assertRaises(lf.TorBoxRefused if status == 401 else lf.TorBoxSaid) as e:
+                lf.torbox_send("POST", "/torrents/controltorrent", b"{}", "application/json")
+            self.assertEqual(str(e.exception), "" if status == 401 else f"TorBox answered {status}")
+            self.closed()
+        # A small one is still passed on: TorBox says there why it refused.
+        self.serve(b'{"detail": "Not cached"}', "HTTP/1.1 400 No\r\n")
+        with self.assertRaisesRegex(lf.TorBoxSaid, "^Not cached$"):
+            lf.torbox_send("POST", "/torrents/controltorrent", b"{}", "application/json")
+
+    def test_cut_off_and_nested_answers(self):
+        self.serve(b'{"data": 5}', "HTTP/1.1 200 OK\r\nContent-Length: 500\r\n")
+        with self.assertRaises(ConnectionError):
+            lf.torbox_get("/user/me")
+        self.closed()
+        with self.assertRaises(ValueError):
+            lf.parse_json(b"[" * 200000)
+
+    def test_an_answer_that_trickles_in_ends_in_time(self):
+        now = FakeClock(self)
+        self.serve(b'{"data": 5}')
+        real = lf.Deadline.readinto
+
+        def slow(reader, buffer):
+            now.now += lf.ANSWER_TIME / 2
+            return real(reader, memoryview(buffer)[:10])
+        with unittest.mock.patch.object(lf.Deadline, "readinto", slow):
+            with self.assertRaises(OSError):
+                lf.torbox_get("/user/me")
 
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
@@ -1095,6 +2639,22 @@ class PageCode(unittest.TestCase):
         day = set(re.findall(r"(--[\w-]+):", re.search(r':root\[data-theme="day"\] \{(.*?)\n\}', self.html, re.S)[1]))
         self.assertEqual(night, day)
         self.assertEqual(set(re.findall(r"var\((--[\w-]+)\)", self.html)) - night, {"--sans", "--mono"})
+
+    def test_export_knows_the_servers_messages(self):
+        """The export only repeats messages on its own list. One that is reworded here would turn into "Other error" there."""
+        with open(os.path.join(APP, "index.html"), encoding="utf-8") as f:
+            page = f.read()
+        safe = json.loads("[" + ",".join(re.findall(r'"[^"]*"', "".join(re.findall(r"const SAFE_\w+ = \[([^\]]*)\]", page)))) + "]")
+        with open(os.path.join(APP, "live_flows.py"), encoding="utf-8") as f:
+            server = f.read()
+        for text in safe:
+            self.assertIn(f'"{text}"', server)
+        errors = re.findall(r'(?:error=|"error"\] = |return None, |UN\w+ = |\d{3}: )"([^"]{12,})"', server)
+        self.assertGreater(len(errors), 8)
+        sections = re.findall(r'section\("([^"]+)"', server) + re.findall(r'part\("\w+", \d+, "([^"]+)"', server)
+        self.assertEqual(len(sections), 8)
+        for text in errors + sections:
+            self.assertIn(text, safe)
 
     @unittest.skipUnless(shutil.which("node"), "needs Node")
     def test_page_script(self):

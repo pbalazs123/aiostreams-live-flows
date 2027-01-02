@@ -1,0 +1,133 @@
+# Docker smoke test
+
+What the automated tests can't check, because they run without Docker. Use a test machine or a copy of your setup, and go through it before
+calling a release tested. The names below are the defaults from `compose.yaml` and `.env.example`.
+
+## Before the release: build and scan
+
+A push to `main`, and a manual run of the workflow from any branch, builds both platforms into one file. That file is scanned, and each platform in it is tested and
+started on a machine of its own kind. A release publishes the same file, and only after all of that passed.
+
+- [ ] In the run under Actions, `image`, `smoke (amd64, …)` and `smoke (arm64, …)` are green. The summary shows one scan report and two lines that
+      start with "Passed", with the same platform digests as in the report.
+
+To do the same by hand you need Linux with Docker, Skopeo, Python and [Grype](https://github.com/anchore/grype/releases/tag/v0.124.0). In a copy of the repo:
+
+```bash
+docker buildx create --name flows --driver docker-container
+docker run --privileged --rm tonistiigi/binfmt --install all   # only to build or start the platform this machine isn't
+mkdir layout record
+docker buildx build --builder flows --no-cache --platform linux/amd64,linux/arm64 -o type=oci,dest=image.tar .
+tar -xf image.tar -C layout
+python3 scripts/release.py split layout scan | tee digest.txt
+for p in amd64 arm64; do grype oci-dir:scan/$p -q -o json=record/grype-$p.json -o table=record/grype-$p.txt; done
+python3 scripts/release.py report layout record
+DIGEST=$(sed -n 's/^digest=//p' digest.txt)
+for p in amd64 arm64; do bash scripts/smoke.sh layout "$DIGEST" $p . || break; done
+docker buildx rm flows
+```
+
+- [ ] The report says "passed" for both platforms and shows the image digests. Look at the problems without a fix: does one matter here?
+- [ ] `smoke.sh` ends with "Passed" for both platforms. It copies the file into a registry that exists only for that run and starts each platform by its digest. It checks:
+  - the tests pass with the image's Python and the program inside the image. The ones that need Node or `openssl` are skipped there and run in the `test` job
+  - locked down as in `compose.yaml`, the demo starts, becomes healthy and opens its page
+  - the running program is `python /app/live_flows.py` as user and group 65534, can write to `/data` and can't write to `/app`
+  - it stops by itself when asked to
+- [ ] If only the platform this machine isn't fails, and with a timeout, emulation is the likely reason. The workflow uses a real arm64 machine, so its result counts.
+
+A false alarm goes into a `.grype.yaml` in the repo, with the reason. The report names everything that is ignored there:
+
+```yaml
+ignore:
+  - vulnerability: CVE-0000-00000   # why it doesn't matter here
+```
+
+## After the release: the published image
+
+The digests are on the run's page under Actions, and in `result.json` in its `scan-record` file. Both are deleted after 90 days, so copy them to the
+table below. Fill in the values of this release:
+
+```bash
+IMAGE=ghcr.io/pbalazs123/aiostreams-live-flows
+VERSION=0.6.0
+gh run download RUN_ID -R pbalazs123/aiostreams-live-flows -n scan-record -D record
+docker buildx imagetools inspect $IMAGE:$VERSION
+docker buildx imagetools inspect $IMAGE:latest
+```
+
+- [ ] The `publish` job was green. Its summary says what it published, and why if `latest` stayed as it is.
+- [ ] If it failed halfway, use "Re-run failed jobs" within a day: it keeps the build, skips a numbered image that is already out and finishes `latest`. "Re-run all
+      jobs" builds again, and stops because a numbered image is never replaced. Later than that, a manual run from `main` rebuilds the newest release as `latest`.
+- [ ] `Digest` at the top is `digest` in `result.json`, for the version and for `latest`. The two platforms have the digests from their scans.
+- [ ] The published image passes the same checks, this time downloaded from the registry:
+
+  ```bash
+  DIGEST=sha256:...   # "digest" in result.json
+  git checkout v$VERSION && rm -rf published
+  skopeo copy --all --preserve-digests docker://$IMAGE:$VERSION oci:published
+  for p in amd64 arm64; do bash scripts/smoke.sh published "$DIGEST" $p . || break; done
+  ```
+
+- [ ] A new scan of the published images finds nothing new that is serious:
+      `for p in amd64 arm64; do grype registry:$IMAGE@$DIGEST --platform linux/$p; done`
+
+| Image | All platforms | amd64 | arm64 | Scan |
+|---|---|---|---|---|
+| 0.5.0 | `sha256:e614b7e27c8ae3b1247f27753d8e453dabed3e346927fc52cbab670c01cfbe1f` | `sha256:fc7c0286c9bc7985e197618475ba04c331f29307e7afe41da60f079ef74a95de` | `sha256:4148ac671fa0a29a7835f31c9cdce411b3fa2e5ee14ba84b227876bb38c08f80` | 2 January 2027, Grype 0.124.0, same result on both: 18 high, 6 of them without a fix yet. The rest are fixed by Alpine updates 0.5.0 doesn't have |
+| 0.6.0 | | | | |
+
+## The way back: 0.5.0
+
+- [ ] The image can still be downloaded for both platforms, without logging in, and is the one in the table:
+
+  ```bash
+  docker logout ghcr.io
+  docker buildx imagetools inspect $IMAGE:0.5.0
+  for p in amd64 arm64; do docker pull --platform linux/$p $IMAGE:0.5.0 && docker rmi $IMAGE:0.5.0; done
+  ```
+
+Last checked on 2 January 2027 without Docker: every part of both platforms was downloaded from the registry and matched its digest. It hasn't
+been started.
+
+## Still open
+
+Nothing in this list has been done for 0.6.0 yet. These need a machine with Docker, or the first real run on GitHub:
+
+- [ ] The first build with the pinned base and Alpine's updates, and its scan
+- [ ] `smoke.sh` on amd64 and arm64. Until now it only ran against stand-ins for Docker and Skopeo
+- [ ] The first `publish` run, which also shows that Skopeo copies the file with its digests unchanged
+- [ ] The queue between two `publish` runs. The decision about `latest` is covered by the tests, the waiting is GitHub's
+- [ ] Starting 0.5.0 again after 0.6.0, with the steps in the README
+
+## Start and update
+
+- [ ] `docker compose config` names the missing setting when `AIOSTREAMS_URL`, `AIOSTREAMS_USER`, `AIOSTREAMS_PASSWORD` or `FLOWS_PASSWORD` is empty.
+- [ ] `docker compose ps` shows the container as healthy, and <http://127.0.0.1:8300> asks for the password.
+- [ ] From another device, port 8300 can't be opened.
+- [ ] Updating from 0.5.0 with the steps in the README keeps the chart and the daily traffic. So does going back.
+- [ ] With `FLOWS_HIDE_VIEWERS=1`, the log reports no files that couldn't be cleaned.
+
+## Which address arrives
+
+The limit on wrong passwords counts by the address a connection arrives from. That depends on Docker's setup, the published port and the proxy, so
+look instead of assuming. This starts a small web server on the same network that prints that address at the start of every line:
+
+```bash
+docker run --rm --network aiostreams_default -p 127.0.0.1:8301:8300 python:3.13-alpine python -u -m http.server -d /tmp 8300
+```
+
+- [ ] On the machine itself, open <http://127.0.0.1:8301>. Note the address.
+- [ ] Through an SSH tunnel to port 8301, if you use one. Note the address.
+- [ ] Through the reverse proxy, if you use one: point it at port 8301 for a moment and open it from two devices. Note the addresses. If both are the
+      same, these visitors share one limit.
+- [ ] If the proxy's address is also the address of other connections, such as Docker's gateway, `FLOWS_TRUSTED_PROXIES` also trusts those. Only set it
+      when nothing else can reach the port.
+- [ ] With Live Flows itself: enter 20 wrong passwords from one device. That one gets "Too many wrong passwords". Check whether a second device
+      can still log in, and that this fits the addresses above.
+
+Stop the small server with Ctrl+C and point the proxy back at port 8300.
+
+## Under load
+
+- [ ] `/health` answers and the container stays healthy with 20 tabs open.
+- [ ] `docker compose stop` ends within a few seconds while tabs are open, and the chart is still there after `docker compose start`.

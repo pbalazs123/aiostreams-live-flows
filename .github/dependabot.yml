@@ -1,0 +1,11 @@
+# Proposes the newest build of the pinned Python base image. Each proposal is built and scanned before it can be merged.
+version: 2
+updates:
+  - package-ecosystem: docker
+    directory: /
+    schedule:
+      interval: weekly
+    ignore:
+      # Another Python version is a decision, not an update.
+      - dependency-name: python
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]

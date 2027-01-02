@@ -1,7 +1,59 @@
 # Changelog
 
-## Unreleased
+## 0.6.0 (2 January 2027)
 
+### ⚠️ Before you update: change `.env`
+
+Live Flows doesn't start until `.env` has these. Keep your other lines and stay in the folder you already use:
+
+```bash
+# The release to run. Use the compose.yaml of the same release.
+FLOWS_VERSION=0.6.0
+# Required now: the password for opening the page. Make one with: openssl rand -hex 24
+FLOWS_PASSWORD=
+# Required, and https:// now.
+AIOSTREAMS_URL=https://aiostreams.example.org
+# Only to stay on http://aiostreams:3000. Read "The connection to AIOStreams" in the README first.
+#AIOSTREAMS_ALLOW_HTTP=1
+# Only to keep TorBox's buttons and download links.
+#TORBOX_CONTROLS=1
+```
+
+Then download this release's `compose.yaml`, because the old one doesn't pass these on. All steps are in the README under
+[Update from 0.5.0 or older](https://github.com/pbalazs123/aiostreams-live-flows/blob/v0.6.0/README.md#%EF%B8%8F-update-from-050-or-older), and the way back is right below it. Your saved data stays in the same
+`live-flows-data` volume, as long as you don't run `docker compose down -v`.
+
+### What changed
+
+- **`FLOWS_PASSWORD` is required.** The page shows who is watching what, so it no longer opens without a password. Only the demo does.
+  `FLOWS_HOSTS` is no longer needed and can be removed
+- **`AIOSTREAMS_URL` has to be `https://`,** because the admin login is sent over it. `AIOSTREAMS_ALLOW_HTTP=1` allows `http://`. There is no
+  default address any more
+- **TorBox's buttons and download links are off unless `TORBOX_CONTROLS=1`.** A page password alone no longer turns them on
+- **Run without Docker, it only opens on this machine** unless `FLOWS_BIND` says otherwise. An image you build yourself from another Dockerfile
+  needs `FLOWS_BIND=0.0.0.0`. On an address other devices can reach, the log now warns even with a password set
+- **`compose.yaml` changed:** `FLOWS_VERSION` picks the image, it passes on `AIOSTREAMS_ALLOW_HTTP`, `TORBOX_CONTROLS` and `FLOWS_TRUSTED_PROXIES`, requires
+  `AIOSTREAMS_URL` and `FLOWS_PASSWORD`, and no longer has `FLOWS_HOSTS`
+- **`FLOWS_HIDE_VIEWERS=1` now cleans older saved data at the start:** viewers, their events and the side files of `state.json`. The chart and
+  daily totals stay. **Changed:** hosts without a name in `FLOWS_SOURCE_NAMES` are now counted as "Other". The saved daily
+  split moves to the names you use at that start, without counting anything twice. Earlier names and short host names become "Not split". That
+  can't be undone, so set the names you want before updating. Backups and snapshots of the volume aren't cleaned
+- **New limits:** 64 requests at the same time, 20 wrong page passwords per address in 5 minutes (100 from everyone), and 30 TorBox changes and links
+  a minute. Behind a reverse proxy all visitors share one limit unless `FLOWS_TRUSTED_PROXIES` is set. All of them are in the README under
+  "Limits on requests"
+- Answers from AIOStreams and TorBox are read up to a size and time limit, and the page says when one was too large
+- Several open TorBox tabs share one request to TorBox
+- What the TorBox buttons send is checked completely before anything goes to TorBox: IDs, names, magnet links and the inside of `.torrent`
+  files. Names and links that are too long are refused instead of cut off
+- Renaming a torrent sends TorBox only its ID and the new name, so tags changed somewhere else in the meantime stay. New names follow TorBox's
+  limits, 2 to 199 characters
+- **The image** starts from a Python base pinned by digest and installs Alpine's security updates during every build. The amd64 and arm64 images are
+  scanned, tested and started before they are published, and a serious problem that has a fix stops it. `latest` never goes back to an older release or build, and
+  a numbered image is never replaced. Started by hand, the publishing workflow rebuilds the newest release, and
+  only from `main`
+- A saved file that can't be read is left alone instead of being replaced by an empty one
+- Download links are now made with the same protected request as the other TorBox buttons, so another website can't trigger them
+- An AIOStreams certificate that isn't trusted has its own message
 - **New look:** a denser dashboard with a Night and a Day theme. One button in the header steps through System, Day and Night, and
   your browser remembers it. **Changed:** it starts on System, so a device in light mode now opens in Day
 - The top row adds requests in the last 24 hours, and the addons' average response time and error rate
@@ -9,8 +61,8 @@
   shows how long AIOStreams has been running
 - Filter streams by title, source, resolution or state. The resolution is read from the file name
 - Click a stream, or a finished one, for its details
-- "Export logs" saves a file for bug reports: figures, addon health and the events since you opened the page. It never has IP
-  addresses, usernames, titles, source host names or account details
+- "Export logs" saves a file for bug reports that is safe to post: figures, and the events since you opened the page as fixed messages. Addons
+  and sources are numbered. It never has IP addresses, usernames, titles, host names, account details or raw error texts
 - **Removed:** the TorBox panel on the main page, because the TorBox tab has your plan and torrents. Problems with TorBox still show in the
   status at the top and on the debrid bubble's light. With `FLOWS_HIDE_VIEWERS=1` there is no tab, so only those two remain
 - **Removed:** "Recent events" and the explanation under the page. The events are still in "Export logs"

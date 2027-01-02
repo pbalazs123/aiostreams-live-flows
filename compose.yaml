@@ -1,20 +1,24 @@
 services:
   live-flows:
-    image: ghcr.io/pbalazs123/aiostreams-live-flows:latest
+    # FLOWS_VERSION picks a release, such as 0.6.0, without a v. Use the compose.yaml of the same release.
+    image: ghcr.io/pbalazs123/aiostreams-live-flows:${FLOWS_VERSION:-latest}
     container_name: aiostreams-live-flows
     restart: unless-stopped
     read_only: true
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
     environment:
-      AIOSTREAMS_URL: ${AIOSTREAMS_URL:-http://aiostreams:3000}
+      AIOSTREAMS_URL: ${AIOSTREAMS_URL:?set AIOSTREAMS_URL in .env, such as https://aiostreams.example.org}
+      # Only for http:// on a private Docker network. Read "The connection to AIOStreams" in the README first.
+      AIOSTREAMS_ALLOW_HTTP: ${AIOSTREAMS_ALLOW_HTTP:-}
       AIOSTREAMS_USER: ${AIOSTREAMS_USER:?set AIOSTREAMS_USER in .env}
       AIOSTREAMS_PASSWORD: ${AIOSTREAMS_PASSWORD:?set AIOSTREAMS_PASSWORD in .env}
-      FLOWS_PASSWORD: ${FLOWS_PASSWORD:-}
-      FLOWS_HOSTS: ${FLOWS_HOSTS:-}
+      FLOWS_PASSWORD: ${FLOWS_PASSWORD:?set FLOWS_PASSWORD in .env, the password for opening the page}
+      FLOWS_TRUSTED_PROXIES: ${FLOWS_TRUSTED_PROXIES:-}
       FLOWS_HIDE_VIEWERS: ${FLOWS_HIDE_VIEWERS:-}
       FLOWS_SOURCE_NAMES: ${FLOWS_SOURCE_NAMES:-}
       TORBOX_API_KEY: ${TORBOX_API_KEY:-}
+      TORBOX_CONTROLS: ${TORBOX_CONTROLS:-}
       TORBOX_STATUS_PARTS: ${TORBOX_STATUS_PARTS:-}
       TZ: ${TZ:-UTC}
     ports:

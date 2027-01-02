@@ -12,10 +12,10 @@ const document = { getElementById: node, addEventListener(t, f) { docOn[t] = f; 
 // A browser whose OS is in light mode, with "night" saved earlier.
 const os = { matches: false, addEventListener(t, f) { this.changed = f; } }, stored = { "flows-theme": "night" };
 const localStorage = { getItem: k => stored[k] ?? null, setItem(k, v) { if (stored.blocked) throw new Error("blocked"); stored[k] = v; } };
-const files = [];
+const files = [], asked = [];
 const ctx = vm.createContext({ document, window: { addEventListener() {}, matchMedia: () => os }, location: { hash: "", pathname: "/" }, history: { replaceState() {} }, localStorage,
   Blob: class { constructor(parts) { files.push(parts.join("")); } }, URL: { createObjectURL: () => "blob:x", revokeObjectURL() {} },
-  fetch: () => new Promise(() => {}), setInterval() {}, setTimeout() {}, clearTimeout() {}, AbortController, console });
+  fetch: (url, options) => { asked.push([url, options]); return new Promise(() => {}); }, setInterval() {}, setTimeout() {}, clearTimeout() {}, AbortController, console });
 vm.runInContext(script, ctx);
 const run = code => vm.runInContext(code, ctx);
 const show = (s, extra = "") => { ctx.given = s; run(`S = given; failed = 0; lastGood = Date.now(); ${extra}; render();`); };
@@ -51,6 +51,13 @@ assert.equal(nodes.fresh.textContent, "LIVE");
 assert.notEqual(new Date().getTimezoneOffset(), 0);
 const d = new Date(today), p = n => String(n).padStart(2, "0");
 assert.ok(nodes.dsvg.innerHTML.includes(`text-anchor="end">${p(d.getUTCDate())}.${p(d.getUTCMonth() + 1)}</text>`));
+
+// A day's bar is as high as its total. What the split leaves out is "Not split", never extra, whatever order the labels come in.
+ctx.parts = (split, total) => { ctx.given = [split, total]; return JSON.parse(run(`dailySplit = { [${today}]: given[0] }; JSON.stringify((l => l.map((x, i) => [x.name, dayParts(${today}, given[1], l)[i]]))(dailyLabels()))`)); };
+assert.deepEqual(ctx.parts({ "My debrid": 600, Other: 300 }, 1000), [["My debrid", 600], ["Other", 300], ["Not split", 100]]);
+assert.deepEqual(ctx.parts({ Other: 300, "My debrid": 600 }, 1000), [["My debrid", 600], ["Other", 300], ["Not split", 100]]);
+assert.deepEqual(ctx.parts({}, 1000), [["Not split", 1000]]);
+run("dailySplit = {}");
 
 // The TorBox tab, then the same with titles hidden.
 ctx.tab = { controls: true, enabled: true, fetched: now / 1000, account: null, queued: [{ id: 1, name: "Secret.Queued" }], torrents: [
@@ -129,7 +136,49 @@ nodes.export.onclick();
 const out = JSON.parse(files.pop());
 assert.ok(!/Secret|203\.0\.113|secretuser|private\.example/i.test(JSON.stringify(out)), JSON.stringify(out));
 assert.deepEqual([out.simulated, out.requests_24h, out.streams.length, out.streams[1].source], [false, 1234, 2, "Source 1"]);
-assert.ok(out.events.some(e => e.text === "TorBox: API downtime"));
+assert.deepEqual(out.addons, [{ name: "Addon 1", requests: 90, errors: 9, error_rate: 10, latency_ms: 100 }, { name: "Addon 2", requests: 10, errors: 1, error_rate: 10, latency_ms: 1100 }]);
+assert.deepEqual([out.system.cpu_pct, out.system.recent.length, out.summary], [5, 2, "Addons have errors"]);
+
+// The same with a marker in every text the server could pass on, also where a number or a known word belongs.
+const M = "zzmark.private.example", exported = (s, extra) => {
+  show(s, "log = []" + (extra ? "; " + extra : "")); nodes.export.onclick();
+  const text = files.pop();
+  assert.ok(!/zzmark|private\.example|203\.0\.113|198\.51\.100|2001:db8/i.test(text), text);
+  return JSON.parse(text);
+};
+const marked = (viewers, over) => state({ version: M, to_viewers: M, demo: false, viewers, [M]: M, updated: now,
+  events: [`203.0.113.5 started ${M} deleted`, `2001:db8::5 finished ${M}`, `198.51.100.7 made a new request (seek or reconnect)`, `TorBox: added ${M} · ${M}`, `TorBox: ${M} started x deleted`, `TorBox: ${M} renamed to ${M}`,
+    `TorBox: ${M} downtime`, `TorBox error: ${M}`, `Collector error: ${M}`, `Couldn't read AIOStreams' viewers: ${M}`, `Couldn't read AIOStreams' ${M}: KeyError`, `AIOStreams feed is back ${M}`, M, "AIOStreams feed is back"]
+    .map((text, i) => ({ t: now - i, level: i ? "info" : M, text, [M]: M })),
+  stats: { addons: [{ name: M, requests: M, errors: M, error_rate: 40, latency_ms: M, [M]: M }], requests_24h: M, system: { cpu_pct: M, recent: [[M, M, M, M]], [M]: M }, bandwidth: null,
+    history: [{ source: M, file: M, ip: "203.0.113.5", user: M, country: M, reason: M, requests: M, started: M, ended: 9e99 }] },
+  torbox: { label: M, checked: now, error: null, account: { plan: M, expires: M, renews: true }, status: { issues: [{ name: M, status: M }, { name: "API", status: "downtime" }], reports: [{ title: M, ends: M }] } }, ...over });
+const stream = activity => ({ key: M, source: M, file: M, ip: "203.0.113.5", user: M, country: M, activity, size: M, pos: M, bps: M, requests: M, started: M });
+let safe = exported(marked({ ok: true, streams: [stream(M), stream("constructor"), stream("paused")] }));
+assert.equal(safe.summary, "Addons failing");
+assert.deepEqual([safe.aiostreams_version, safe.outgoing_mbit_s, safe.addons], [null, null, [{ name: "Addon 1", requests: null, errors: null, error_rate: 40, latency_ms: null }]]);
+assert.deepEqual([safe.streams.map(v => v.state), safe.finished[0].how, safe.finished[0].ended], [["other", "other", "paused"], "other", null]);
+assert.deepEqual(safe.torbox.issues, [{ part: "Other part", status: "other" }, { part: "API", status: "downtime" }]);
+assert.deepEqual(safe.events.map(e => e.text), ["A viewer started a stream", "A viewer finished a stream", "A viewer made a new request", "A torrent was added to TorBox", "A TorBox torrent was changed", "A TorBox torrent was changed",
+  "TorBox reported a problem", "TorBox reading failed", "Collector error", "Couldn't read AIOStreams' viewers", "Other event", "Other event", "Other event", "AIOStreams feed is back"]);
+assert.equal(safe.events[0].level, "other");
+// Every other state of the status line, and errors from outside.
+const live = { ok: true, streams: [stream(M)] }, addon = rate => ({ stats: { addons: [{ name: M, requests: 5, errors: 1, error_rate: rate, latency_ms: 5 }] } });
+assert.equal(exported(marked(live, addon(10)), "").summary, "TorBox has a problem");
+assert.equal(exported(marked(live, { ...addon(10), torbox: null })).summary, "Addons have errors");
+safe = exported(marked(live, { ...addon(0), torbox: { label: M, error: M, status: null, account: null } }));
+assert.deepEqual([safe.summary, safe.torbox.error], ["TorBox has a problem", "Other error"]);
+assert.equal(exported(marked(live, { ...addon(0), torbox: { label: M, error: null, status: { issues: [{ name: M, status: M }] }, account: null } })).summary, "TorBox needs attention");
+assert.equal(exported(marked(live, { ...addon(0), torbox: null })).summary, "Everything is running");
+assert.equal(exported(marked(live, { updated: now - 31000 })).summary, "Live Flows has stopped updating");
+assert.equal(exported(marked(live), "lastGood = Date.now() - 16000").summary, "This page can't reach its server");
+for (const [error, want] of [[M, "Other error"], [`AIOStreams ${M} answered in an unexpected way. Live Flows was tested with 2.37.0`, "AIOStreams answered in an unexpected way"], ["AIOStreams answered with status 502", "AIOStreams answered with status 502"],
+  [`AIOStreams answered with status 502 ${M}`, "Other error"], ["Can't reach AIOStreams at AIOSTREAMS_URL", "Can't reach AIOStreams at AIOSTREAMS_URL"]]) {
+  safe = exported(marked({ ok: false, error }, { stats: {} }));
+  assert.deepEqual([safe.feed.error, safe.summary], [want, "Can't read AIOStreams"]);
+}
+for (const [version, want] of [["2.37.0", "2.37.0"], ["v2.38.1-" + M, "2.38.1"], ["203.0.113.5", null], [M + " 2.37.0", null]]) assert.equal(exported(marked(live, { version })).aiostreams_version, want);
+show(two(), "log = []");
 
 // What AIOStreams doesn't report shows only when the server sends it, which it does in the demo.
 for (const id of ["telemetry", "pipeline", "kCache"]) assert.equal(nodes[id].hidden, true, id);
@@ -144,3 +193,52 @@ assert.ok(nodes.dBody.innerHTML.includes("Response headers") && !nodes.dBody.inn
 nodes.drawer.close();
 filter("fResult", "failed");
 assert.ok(nodes.flows.innerHTML.includes("Plain") && !nodes.flows.innerHTML.includes("&quot;&gt;&lt;img src=x onerror=alert(1)&gt;</button>"));
+
+// The server decides about TorBox's controls. Without them there are no buttons and no links to ask for.
+run(`tab.controls = false; TB.data = tab; tbRender();`);
+assert.ok(nodes.tbList.innerHTML.includes("Secret.Film") && !/data-act|data-link/.test(nodes.tbList.innerHTML));
+assert.ok(nodes.tbAddBtn.hidden && !nodes.tbNote.hidden && nodes.tbNote.textContent.includes("TORBOX_CONTROLS"));
+run(`tab.controls = true; tbRender();`);
+assert.ok(/data-act/.test(nodes.tbList.innerHTML) && /data-link/.test(nodes.tbList.innerHTML) && nodes.tbNote.hidden);
+asked.length = 0;
+docOn.click({ target: { closest: q => q === "[data-link]" ? { dataset: { link: "7", file: "0" }, parentElement: {} } : null } });
+assert.deepEqual([asked[0][0], asked[0][1].method, asked[0][1].headers["X-Live-Flows"], JSON.parse(asked[0][1].body)], ["api/torbox/link", "POST", "1", { torrent: "7", file: "0" }]);
+
+// A rename sends the ID and the new name. The name on the button is only for the message.
+const wide = "\u{1F3AC}";
+for (const [typed, sent] of [["  New: name ", "New: name"], ["x".repeat(199), "x".repeat(199)], [wide.repeat(199), wide.repeat(199)], ["ab", "ab"], ["x".repeat(200)], ["x"], ["x:"], ["<>"], ["  "], [""], [null], ["Secret.Film"]]) {
+  asked.length = 0; run(`tbSay("")`); let question = "";
+  ctx.window.prompt = q => { question = q; return typed; };
+  ctx.pressed = { dataset: { act: "rename", id: "7", name: "Secret.Film" }, textContent: "Rename" };
+  run("tbAct(pressed)");
+  const changes = asked.filter(a => a[1]?.method === "POST").map(a => [a[0], JSON.parse(a[1].body)]);
+  assert.deepEqual(changes, sent ? [["api/torbox/action", { op: "rename", id: "7", name: "Secret.Film", new_name: sent }]] : [], String(typed));
+  assert.ok(question.includes("2 to 199 characters"));
+  assert.equal((nodes.tbApiErr.textContent || "").includes("2 to 199"), !sent && !!typed?.trim() && typed !== "Secret.Film", String(typed));
+}
+
+// Told to wait or to log in again, the page stops asking, says why, and goes on by itself when the time is over.
+let finished = false;
+process.on("exit", code => { if (!code && !finished) { console.error("the last checks didn't finish"); process.exitCode = 1; } });
+(async () => {
+  let calls = 0, answer;
+  ctx.fetch = async () => { calls++; return answer; };
+  const say = (status, wait) => { answer = { ok: status === 200, status, headers: { get: k => k === "Retry-After" ? wait : null }, json: async () => state() }; };
+  const poll = () => run("busy = false; refresh()");
+  say(200); await poll();
+  assert.equal(nodes.fresh.textContent, "LIVE");
+  say(429, "120"); calls = 0; await poll(); await poll(); await run("tbLoad()"); await run("loadDaily()");
+  assert.equal(calls, 1);
+  assert.deepEqual([nodes.fresh.textContent, nodes.vsub.textContent.startsWith("Too many wrong passwords")], ["NO DATA", true]);
+  assert.ok(run("holdUntil") - Date.now() > 110000 && run("holdUntil") - Date.now() <= 120000);
+  run("holdUntil = Date.now() - 1"); say(200); await poll();
+  assert.deepEqual([calls, nodes.fresh.textContent, run("held")], [2, "LIVE", ""]);
+  // A button that has to wait doesn't stop the page.
+  answer = { ok: false, status: 429, headers: { get: () => "60" }, json: async () => ({ error: "Too many TorBox changes" }) };
+  await assert.rejects(run("tbPost({})"), /Too many TorBox changes/);
+  say(200); calls = 0; await poll();
+  assert.equal(calls, 1);
+  say(401); calls = 0; await poll(); await poll();
+  assert.deepEqual([calls, nodes.vsub.textContent], [1, "The page password is needed. Reload the page to enter it"]);
+  finished = true;
+})().catch(e => { console.error(e); process.exit(1); });

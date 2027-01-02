@@ -6,7 +6,7 @@ ever sends is the login itself: everything else goes through aio_get, which refu
 
 TorBox (optional, TORBOX_API_KEY): a separate thread reads TorBox's public status page and, with the key, only GETs the
 account and the torrent list once a minute for the panel, which gets counts only. The TorBox tab lists the torrents with their
-names and, only when FLOWS_PASSWORD is set, TorBox's own controls: reannounce, resume, rename, delete, queue start/remove, add
+names and, only when TORBOX_CONTROLS is set, TorBox's own controls: reannounce, resume, rename, delete, queue start/remove, add
 by magnet or .torrent, and download links. Every TorBox call goes through torbox_get or torbox_send, which refuse paths
 outside TORBOX_READS and TORBOX_WRITES. Never the "all" flag: one item per request. The key never reaches the browser.
 With FLOWS_HIDE_VIEWERS on there is no tab, since torrent names say what people watch.
@@ -18,7 +18,6 @@ default) plus the streams still playing. Days from before it started counting st
 History, events and the daily figures are saved to FLOWS_DATA every 30 s and on shutdown. Stream URLs never reach the browser or the disk, only a source label.
 """
 import base64
-import binascii
 import collections
 import hashlib
 import functools
@@ -26,11 +25,13 @@ import hmac
 import http.client
 import http.server
 import ipaddress
+import io
 import json
+import math
 import os
 import re
 import signal
-import socketserver
+import ssl
 import sys
 import threading
 import time
@@ -53,6 +54,22 @@ SPLIT_EVERY = 300
 SPLIT_DAYS = 8                  # AIOStreams keeps finished streams 7 days unless STREAMS_HISTORY_RETENTION_DAYS says otherwise
 SPLIT_PAGE = 500                # the most AIOStreams returns at once
 SPLIT_PAGES = 10
+# Limits. A page asks for its figures every 2 seconds, one request at a time, so even 20 open tabs use a few handlers.
+HANDLERS = 64                   # requests answered at the same time
+SPARE_HANDLERS = 8              # beyond those: only /health is answered, anything else gets 503
+BACKLOG = 64                    # connections that may wait to be accepted
+SEND_TIME = 30                  # to send one answer (Handler.timeout is for the whole request to come in)
+BODY_TIME = 60                  # for an uploaded .torrent to come in
+ACTIONS_AT_ONCE = 4             # TorBox changes and links being handled at the same time
+ACTIONS = (30, 60)              # TorBox changes and links together: this many per so many seconds
+WRONG_PER_PEER = (20, 300)      # wrong page passwords from one address
+WRONG_IN_ALL = (100, 300)       # and from everyone, except addresses that logged in lately
+PEERS_KEPT = 1024
+KNOWN_KEPT = 256
+KNOWN_FOR = 12 * 3600
+ANSWER_TIME = 15                # for a whole answer from AIOStreams or TorBox, however slowly it comes (a TorBox change: 60)
+MB = 2**20
+AIO_MAX, TORBOX_MAX, STATUS_MAX, CHANGE_MAX, ERROR_MAX = 16 * MB, 16 * MB, 4 * MB, MB, MB // 16
 READS = (
     "/dashboard/streams/live",
     "/dashboard/streams/history?limit=8",
@@ -80,19 +97,34 @@ def parse_names(raw):
     return {k.strip().lower(): v.strip() for k, v in (p.split("=", 1) for p in raw.split(",") if "=" in p)}
 
 
+def parse_networks(raw):
+    """Addresses or ranges, or None if one isn't. "Everyone" isn't a proxy either."""
+    try:
+        found = [ipaddress.ip_network(p, strict=False) for p in parse_list(raw)]
+    except ValueError:
+        return None
+    return None if any(n.prefixlen == 0 for n in found) else found
+
+
 AIO_URL = os.environ.get("AIOSTREAMS_URL", "").strip().rstrip("/")
 AIO_USER = os.environ.get("AIOSTREAMS_USER", "")
 AIO_PASSWORD = os.environ.get("AIOSTREAMS_PASSWORD", "")
+AIO_ALLOW_HTTP = env_on("AIOSTREAMS_ALLOW_HTTP")
 DEMO = env_on("FLOWS_DEMO")
 HIDE = env_on("FLOWS_HIDE_VIEWERS")
 PAGE_PASSWORD = os.environ.get("FLOWS_PASSWORD", "")
 SOURCE_NAMES = parse_names(os.environ.get("FLOWS_SOURCE_NAMES", ""))
-BIND = os.environ.get("FLOWS_BIND", "0.0.0.0")
+# Run directly, only this machine can connect. In the image (it sets FLOWS_IN_CONTAINER) it listens on every address of the container, or
+# Docker couldn't pass connections on; there the published port decides who can connect. An empty FLOWS_BIND counts as not set.
+BIND = os.environ.get("FLOWS_BIND", "").strip() or ("0.0.0.0" if env_on("FLOWS_IN_CONTAINER") else "127.0.0.1")
 # Host names the page may be opened on without a page password, see host_allowed.
 HOSTS = {h.lower() for h in parse_list(os.environ.get("FLOWS_HOSTS", ""))}
+# Reverse proxies whose X-Forwarded-For is believed when wrong passwords are counted.
+TRUSTED_PROXIES = parse_networks(os.environ.get("FLOWS_TRUSTED_PROXIES", ""))
 PORT = int(os.environ.get("FLOWS_PORT", "8300"))
 DATA_FILE = os.path.join(os.environ.get("FLOWS_DATA", "/data"), "state.json")
 TORBOX_KEY = os.environ.get("TORBOX_API_KEY", "").strip()
+TORBOX_CONTROLS = env_on("TORBOX_CONTROLS")
 # Parts of TorBox's status page that streaming from TorBox depends on.
 TORBOX_PARTS = parse_list(os.environ.get("TORBOX_STATUS_PARTS", "")) or ["API", "Database", "Public torrents", "Private torrents"]
 TORBOX_API = "https://api.torbox.app/v1/api"
@@ -100,6 +132,13 @@ TORBOX_STATUS = "https://status.torbox.app/index.json"
 TORBOX_READS = ("/user/me", "/torrents/mylist", "/queued/getqueued", "/torrents/requestdl")
 TORBOX_WRITES = ("/torrents/controltorrent", "/queued/controlqueued", "/torrents/edittorrent", "/torrents/createtorrent")
 TORBOX_TORRENT_OPS = ("reannounce", "resume", "delete")
+# What the buttons may send. Sizes are in characters.
+TORRENT_MAX = 5 * 2**20
+TORRENT_ITEMS = 500_000         # values in a .torrent: one of 5 MB that lists 50,000 files has about 350,000
+TORRENT_DEPTH = 100
+NAME_MAX, FILE_NAME_MAX, LABEL_MAX, MAGNET_MAX = 300, 255, 4096, 8000
+# TorBox's rules for a new name: above 1 and below 200 characters, and it takes these characters out itself (api-docs.torbox.app, checked 2027-01-02).
+RENAME_MIN, RENAME_MAX, RENAME_REMOVED = 2, 199, re.compile(r'[<>:"/\\|?*]')
 TORBOX_QUEUE_OPS = ("start", "delete")
 TAB_CACHE = 30
 TORBOX_EVERY = 60
@@ -111,14 +150,24 @@ state = {"ready": False}
 lock = threading.Lock()
 demo = None
 _cache = {}
+_reading = {}  # cache key -> the read that is under way, see cached
+_cache_lock = threading.Lock()
 _geo = {}
 _seen = {"viewers": {}, "feed_ok": None}
 _aio = {"cookie": None, "retry": 0, "error": None}
 _save_failed = {"said": False}
 _save_lock = threading.Lock()
+_saved = {"unreadable": False, "left": []}  # see load and clean_saved
 _beat = {"at": time.monotonic()}  # when the last reading finished
 _problems = set()
 UNREACHABLE = "Can't reach AIOStreams at AIOSTREAMS_URL"
+UNTRUSTED = "AIOStreams' HTTPS certificate isn't trusted, so nothing was sent. Check AIOSTREAMS_URL"
+TOO_MUCH = "AIOStreams sent more data than Live Flows accepts"
+TORBOX_TOO_MUCH = "TorBox sent more data than Live Flows accepts"
+BUILTIN_SOURCES = {"usenet": "Usenet", "debrid": "Debrid", "other": "Other"}
+# The saved events that come back with FLOWS_HIDE_VIEWERS on: none of these say who or what.
+HIDDEN_EVENTS = ("Viewer started a stream", "Viewer finished a stream", "Viewer made a new request (seek or reconnect)", "AIOStreams feed is back",
+                 "AIOStreams feed stopped answering", "TorBox is back to normal")
 BAD_DATA = (AttributeError, IndexError, KeyError, OverflowError, TypeError, ValueError)
 # Bytes served per UTC day (day start in ms -> bytes), and the same days by source label (-> {label: bytes}). Kept for good.
 daily = {}
@@ -126,36 +175,76 @@ split = {}
 
 
 def save():
-    """Written beside the real file and swapped in, so a crash can't leave half a file. Holds viewer IPs and filenames, so owner only."""
-    if DEMO:
-        return
+    """Written beside the real file and swapped in, so a crash can't leave half a file. Holds viewer IPs and filenames, so owner only.
+    True when the file on disk is now this one."""
+    if DEMO or _saved["unreadable"]:
+        return False
+    tmp = DATA_FILE + ".tmp"
     try:
         with _save_lock:  # the shutdown handler and the poller must not write the same .tmp at once
             with lock:
                 text = json.dumps({"hidden": HIDE, "history": list(history), "events": list(events), "viewers": _seen["viewers"],
                                    "daily": sorted(daily.items()), "split": split})
-            tmp = DATA_FILE + ".tmp"
-            with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
-                f.write(text)
-                f.flush()
-                os.fsync(f.fileno())
-            os.replace(tmp, DATA_FILE)
+            # One left by a crash goes first: a new file always has the right owner and mode, and never follows a link.
+            remove(tmp)
+            try:
+                with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as f:
+                    f.write(text)
+                    f.flush()
+                    os.fsync(f.fileno())
+                os.replace(tmp, DATA_FILE)
+            except OSError:
+                try:
+                    remove(tmp)
+                except OSError:
+                    pass
+                raise
         _save_failed["said"] = False
+        return True
     except (OSError, RuntimeError, ValueError) as e:
         if not _save_failed["said"]:
             log(f"Keeping data in memory only, can't write to {DATA_FILE}: {type(e).__name__}")
         _save_failed["said"] = True
+        return False
+
+
+def remove(path):
+    try:
+        os.remove(path)
+    except FileNotFoundError:
+        pass
+
+
+def clean_saved():
+    """With FLOWS_HIDE_VIEWERS: nothing saved before it was turned on stays in the folder. load already kept viewers out of memory, so this
+    only has to write that and remove the side files. It runs at every start and every save, so what failed is tried again."""
+    left = []
+    for name in (DATA_FILE + ".tmp", DATA_FILE + ".bad"):
+        try:
+            remove(name)
+        except OSError as e:
+            left.append(f"{os.path.basename(name)} ({type(e).__name__})")
+    if not save():
+        left.append(os.path.basename(DATA_FILE))
+    if left and left != _saved["left"]:
+        log(f"FLOWS_HIDE_VIEWERS is on, but these files couldn't be cleaned and may still hold viewer data: {', '.join(left)}. "
+            f"The page doesn't show it. Check that {os.path.dirname(DATA_FILE)} and the files in it can be read and written")
+    elif _saved["left"] and not left:
+        log("The saved files are cleaned of viewer data now")
+    _saved["left"] = left
 
 
 def load():
-    """Each part on its own, so one damaged part can't take the daily history with it."""
+    read_saved()
+    if HIDE and not DEMO:
+        hide_labels()
+        clean_saved()
+
+
+def read_saved():
+    """Each part on its own, so one damaged part can't take the daily history with it. With FLOWS_HIDE_VIEWERS viewers don't get past here."""
     bad = DATA_FILE + ".bad"
-    if HIDE:
-        # The copy kept below may hold viewers from before the setting was turned on.
-        try:
-            os.remove(bad)
-        except OSError:
-            pass
+    _saved["unreadable"] = False
     try:
         with open(DATA_FILE) as f:
             saved = json.load(f)
@@ -164,9 +253,11 @@ def load():
     except FileNotFoundError:
         return
     except OSError as e:
-        log(f"Starting without saved data: {type(e).__name__}")
+        # It may be fine again after a restart, so it isn't replaced by an empty one: the daily history is in it.
+        _saved["unreadable"] = True
+        log(f"Can't read {DATA_FILE}, so it is left alone and nothing is saved until a restart: {type(e).__name__}")
         return
-    except ValueError:
+    except (ValueError, RecursionError):
         saved, damaged = {}, ["everything"]
     else:
         damaged = []
@@ -183,12 +274,18 @@ def load():
         found = saved.get("events", [])
         if not isinstance(found, list) or not all(isinstance(e, dict) and isinstance(e.get("text"), str) for e in found):
             raise ValueError("events")
+        if HIDE:
+            found = [{"t": int(e["t"]), "level": e["level"] if e.get("level") in ("good", "info", "warn", "crit") else "info", "text": e["text"]}
+                     for e in found if e["text"] in HIDDEN_EVENTS]
         events.extend(found)
 
     def load_viewers():
         found = saved.get("viewers", {})
         if not isinstance(found, dict) or not all(isinstance(v, dict) for v in found.values()):
             raise ValueError("viewers")
+        if HIDE:
+            # Enough to know which streams were already playing.
+            found = {k: {"requests": v["requests"] if isinstance(v.get("requests"), int) else 0} for k, v in found.items() if re.fullmatch("[0-9a-f]{10}", k)}
         _seen["viewers"] = found
 
     def load_days():
@@ -201,10 +298,7 @@ def load():
             raise ValueError("split")
         merge_split(saved.get("split"))
 
-    parts = {"history": load_history, "daily": load_days, "split": load_split}
-    # Saved before FLOWS_HIDE_VIEWERS was turned on: those events and viewers must not come back.
-    if saved.get("hidden") or not HIDE:
-        parts.update(events=load_events, viewers=load_viewers)
+    parts = {"history": load_history, "daily": load_days, "split": load_split, "events": load_events, "viewers": load_viewers}
     for name, part in parts.items():
         try:
             part()
@@ -247,6 +341,40 @@ def merge_split(days):
                 day[str(label)] = int(b)
 
 
+def hide_labels():
+    """Put the source labels saved earlier under the labels source_of gives now, so no host name stays and no traffic is in two places.
+    Only sums per day and label were ever saved, so which bytes two labels share can't be looked up. The rule never counts any twice:
+    - Different sources under one name now (two hosts, or "Debrid" and a host) add up: a stream has one source.
+    - The name itself, and "Other", may already hold those same bytes, because the last days are counted again after a change. The larger one
+      counts, not both.
+    - Anything that isn't a full host name may be an earlier name of a source counted elsewhere, now or at the next reading. It is taken
+      out, and the page shows those bytes as "Not split".
+    The daily totals aren't used or changed: they go by the hour something was served, this by the day the stream started."""
+    now = {k: SOURCE_NAMES.get(k) or label for k, label in BUILTIN_SOURCES.items()}
+    current = set(now.values()) | {name for name in SOURCE_NAMES.values() if name}
+    defaults = {label: k for k, label in BUILTIN_SOURCES.items()}
+    for t, by in split.items():
+        sources, single = {}, {}  # per name now: bytes per separate source, and the largest that may overlap with those
+        for label, b in by.items():
+            key = defaults.get(label) or label.lower()
+            if label in current:
+                name, key = label, None
+            elif key in now:
+                name, key = now[key], key if key != "other" else None
+            elif SOURCE_NAMES.get(key):
+                name = SOURCE_NAMES[key]
+            elif re.fullmatch(r"[0-9a-z_-]*[.:][0-9a-z_.:%-]*", label):
+                name = now["other"]
+            else:
+                continue
+            if key is None:
+                single[name] = max(single.get(name, 0), b)
+            else:
+                found = sources.setdefault(name, {})
+                found[key] = max(found.get(key, 0), b)
+        split[t] = {name: max(single.get(name, 0), sum(sources.get(name, {}).values())) for name in sorted({*sources, *single})}
+
+
 def stop(*_args):
     signal.signal(signal.SIGTERM, signal.SIG_IGN)  # a second one would interrupt this save
     save()
@@ -276,17 +404,244 @@ def section(name, fn):
     return value
 
 
+def clock():
+    return time.monotonic()
+
+
+class Limit:
+    """At most so many per window of so many seconds, for each key. A window starts with its first count. Windows are equally long, so the
+    oldest key is also the first to expire, and with more than `keys` of them it is the one to go. Use it with _limit_lock held."""
+
+    def __init__(self, most, seconds, keys=1):
+        self.most, self.seconds, self.keys = most, seconds, keys
+        self.seen = collections.OrderedDict()  # key -> [count, when the window ends]
+
+    def wait(self, key=None):
+        """Seconds until the next one is allowed, 0 for now."""
+        count, ends = self.seen.get(key, (0, 0))
+        left = ends - clock()
+        return max(1, math.ceil(left)) if count >= self.most and left > 0 else 0
+
+    def add(self, key=None):
+        now = clock()
+        while self.seen and next(iter(self.seen.values()))[1] <= now:
+            self.seen.popitem(last=False)
+        if key not in self.seen:
+            if len(self.seen) >= self.keys:
+                self.seen.popitem(last=False)
+            self.seen[key] = [0, now + self.seconds]
+        self.seen[key][0] += 1
+        return self.seen[key][0] == self.most
+
+
+class Limited(Exception):
+    def __init__(self, wait):
+        super().__init__("limited")
+        self.wait = wait
+
+
+_limit_lock = threading.Lock()
+_wrong, _wrong_all, _spent, _failed_requests = Limit(*WRONG_PER_PEER, PEERS_KEPT), Limit(*WRONG_IN_ALL), Limit(*ACTIONS), Limit(1, 60)
+_known = collections.OrderedDict()  # address -> until when it counts as one that logged in
+_actions = threading.BoundedSemaphore(ACTIONS_AT_ONCE)
+
+
+def spend():
+    """One TorBox change or download link. Shared by everyone, because there is one TorBox account behind it."""
+    with _limit_lock:
+        wait = _spent.wait()
+        if wait:
+            raise Limited(wait)
+        _spent.add()
+
+
+def peer_name(address):
+    """What wrong passwords are counted by: an IPv4 address, or the /64 an IPv6 one is in, as one device can use all of that."""
+    ip = ipaddress.ip_address(address)
+    ip = getattr(ip, "ipv4_mapped", None) or ip
+    return str(ip) if ip.version == 4 else str(ipaddress.ip_network((int(ip), 64), strict=False))
+
+
+def peer_of(address, forwarded=()):
+    """The connection's own address. Only when that is a proxy in FLOWS_TRUSTED_PROXIES: the last address in X-Forwarded-For that isn't
+    one. Anything further to the left was sent by the client and can be made up."""
+    for hop in [address] + [h.strip() for h in reversed(",".join(forwarded).split(","))]:
+        try:
+            ip = ipaddress.ip_address(hop)
+        except ValueError:
+            break
+        ip = getattr(ip, "ipv4_mapped", None) or ip
+        address = str(ip)
+        if not any(ip in n for n in TRUSTED_PROXIES or ()):
+            break
+    return peer_name(address)
+
+
+def right_password(header):
+    if not header.startswith("Basic "):
+        return False
+    try:
+        given = base64.b64decode(header[6:], validate=True).partition(b":")[2]
+    except ValueError:
+        return False
+    return hmac.compare_digest(given, PAGE_PASSWORD.encode())
+
+
+def check_login(peer, header):
+    """(may this request in, seconds to wait). While an address has to wait its password isn't looked at: answering a right one would
+    make the limit useless. A right password doesn't clear the count either, or someone behind the same proxy could guess on. A request
+    without a password is a browser's first one, not a guess."""
+    if not PAGE_PASSWORD:
+        return DEMO, 0  # config_problem refuses to start like this, and if it ever runs anyway nothing is shown
+    if not header:
+        return False, 0
+    with _limit_lock:  # from looking at the count to adding to it, so requests at the same time can't get more tries
+        wait = _wrong.wait(peer) or (_known.get(peer, 0) <= clock() and _wrong_all.wait())
+        if wait:
+            return False, wait
+        if right_password(header):
+            _known[peer] = clock() + KNOWN_FOR
+            _known.move_to_end(peer)
+            while len(_known) > KNOWN_KEPT or next(iter(_known.values())) <= clock():
+                _known.popitem(last=False)
+            return True, 0
+        one, everyone = _wrong.add(peer), _wrong_all.add()
+    if one:
+        log(f"Too many wrong page passwords from one address: it has to wait up to {WRONG_PER_PEER[1] // 60} minutes")
+    if everyone:
+        log(f"Too many wrong page passwords from different addresses: new ones have to wait up to {WRONG_IN_ALL[1] // 60} minutes")
+    return False, 0
+
+
+class Reading:
+    """One read that others may be waiting for."""
+
+    def __init__(self):
+        self.done, self.value, self.error = threading.Event(), None, None
+
+
 def cached(key, ttl, fn, fetch=True):
-    """None means the read failed, and is kept for a short time only. With fetch off: what is still fresh, or None."""
-    now = time.monotonic()
-    hit = _cache.get(key)
-    if hit and now - hit[0] < (ttl if hit[1] is not None else min(ttl, RETRY_FAILED)):
-        return hit[1]
-    if not fetch:
-        return None
-    value = fn()
-    _cache[key] = (now, value)
-    return value
+    """None means the read failed, and is kept for a short time only. With fetch off: what is still fresh, or None. Who asks while
+    another is already reading waits for that answer, also when it is an error, so many tabs make one request."""
+    with _cache_lock:
+        now = clock()
+        hit = _cache.get(key)
+        if hit and now - hit[0] < (ttl if hit[1] is not None else min(ttl, RETRY_FAILED)):
+            return hit[1]
+        if not fetch:
+            return None
+        reading, mine = _reading.get(key), False
+        if reading is None:
+            reading, mine = _reading.setdefault(key, Reading()), True
+    if not mine:
+        if not reading.done.wait(3 * ANSWER_TIME):
+            raise TimeoutError("still reading")
+        if reading.error:
+            raise reading.error
+        return reading.value
+    try:
+        reading.value = fn()
+        with _cache_lock:
+            if _reading.get(key) is reading:  # not when forget was called meanwhile: this may be from before the change
+                _cache[key] = (now, reading.value)
+        return reading.value
+    except BaseException as e:
+        # Waiting threads each raise their own, as raising one exception in several threads mixes up their tracebacks.
+        reading.error = type(e)() if isinstance(e, (TorBoxRefused, TooMuch)) else OSError(type(e).__name__)
+        raise
+    finally:
+        with _cache_lock:
+            if _reading.get(key) is reading:
+                del _reading[key]
+        reading.done.set()
+
+
+def forget(*keys):
+    """The next read is a new one. One that is under way still answers who was waiting for it, but isn't kept."""
+    with _cache_lock:
+        for key in keys:
+            _cache.pop(key, None)
+            _reading.pop(key, None)
+
+
+class TooMuch(OSError):
+    """An answer over its size limit."""
+
+
+def read_all(answer, limit):
+    """The body, at most `limit` bytes: counted as they come, whatever Content-Length says or doesn't. The caller closes the answer."""
+    declared = str(answer.headers.get("Content-Length") or "")
+    if declared.isdecimal() and (len(declared) > 15 or int(declared) > limit):
+        raise TooMuch
+    parts, size = [], 0
+    while True:
+        part = answer.read1(min(65536, limit + 1 - size))
+        if not part:
+            break
+        parts.append(part)
+        size += len(part)
+        if size > limit:
+            raise TooMuch
+    if getattr(answer, "length", None):
+        raise ConnectionError("cut off")
+    return b"".join(parts)
+
+
+def parse_json(body):
+    try:
+        return json.loads(body)
+    except RecursionError:
+        raise ValueError("nested too deep") from None
+
+
+class Deadline(io.RawIOBase):
+    """Reads from a socket with one end time for everything. A socket's own timeout starts again with every byte."""
+
+    def __init__(self, raw, sock, seconds):
+        super().__init__()
+        self.raw, self.sock, self.ends = raw, sock, clock() + seconds
+
+    def readable(self):
+        return True
+
+    def readinto(self, buffer):
+        left = self.ends - clock()
+        if left <= 0:
+            raise TimeoutError("too slow")
+        self.sock.settimeout(left)
+        return self.raw.readinto(buffer)
+
+    def close(self):
+        self.raw.close()
+        super().close()
+
+
+class Answer(http.client.HTTPResponse):
+    def __init__(self, sock, *args, **kwargs):
+        super().__init__(sock, *args, **kwargs)
+        self.fp = io.BufferedReader(Deadline(self.fp.detach(), sock, max(ANSWER_TIME, sock.gettimeout() or 0)))
+
+
+class HttpConnection(http.client.HTTPConnection):
+    response_class = Answer
+
+
+class HttpsConnection(http.client.HTTPSConnection):
+    response_class = Answer
+
+
+class HttpHandler(urllib.request.HTTPHandler):
+    def http_open(self, req):
+        return self.do_open(HttpConnection, req)
+
+
+class HttpsHandler(urllib.request.HTTPSHandler):
+    def __init__(self, context):
+        super().__init__(context=context)
+        self.tls = context
+
+    def https_open(self, req):
+        return self.do_open(HttpsConnection, req, context=self.tls)
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -296,7 +651,18 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-_opener = urllib.request.build_opener(NoRedirect)
+def make_opener():
+    """Certificates and host names are always checked. SSL_CERT_FILE can name a private CA, there is no way to turn the check off."""
+    return urllib.request.build_opener(NoRedirect, HttpHandler, HttpsHandler(ssl.create_default_context()))
+
+
+_opener = make_opener()
+
+
+def connection_error(e):
+    if isinstance(e, TooMuch):
+        return TOO_MUCH
+    return UNTRUSTED if isinstance(getattr(e, "reason", e), ssl.SSLCertVerificationError) else UNREACHABLE
 
 
 def broken_answers(fn):
@@ -321,9 +687,10 @@ def aio_call(path, data=None, cookie=None):
                                  headers=headers, method="POST" if data is not None else "GET")
     try:
         with _opener.open(req, timeout=8) as r:
-            return r.status, r.read(), r.headers
+            return r.status, read_all(r, AIO_MAX), r.headers
     except urllib.error.HTTPError as e:
-        return e.code, e.read(), e.headers
+        with e:  # the status says enough, so its body isn't read
+            return e.code, b"", e.headers
 
 
 def aio_login():
@@ -333,9 +700,9 @@ def aio_login():
     _aio["retry"] = time.monotonic() + LOGIN_RETRY
     try:
         status, _body, headers = aio_call("/auth/login", {"username": AIO_USER, "password": AIO_PASSWORD})
-    except OSError:
+    except OSError as e:
         # No answer is not a refused password: try again soon, it can't trip the rate limit.
-        _aio.update(retry=time.monotonic() + LOGIN_RETRY_UNREACHABLE, error=UNREACHABLE)
+        _aio.update(retry=time.monotonic() + LOGIN_RETRY_UNREACHABLE, error=connection_error(e))
         return False
     for c in headers.get_all("Set-Cookie") or []:
         if status == 200 and c.startswith("aiostreams.session="):
@@ -363,8 +730,9 @@ def torbox_get(path, params=None):
                                                "User-Agent": "aiostreams-live-flows"})
     try:
         with _opener.open(req, timeout=10) as r:
-            body = json.load(r)
+            body = parse_json(read_all(r, TORBOX_MAX))
     except urllib.error.HTTPError as e:
+        e.close()
         if e.code in (401, 403):
             raise TorBoxRefused() from None
         raise ValueError(f"status {e.code}") from None
@@ -382,36 +750,45 @@ def torbox_send(method, path, body, content_type):
     """Send one change to TorBox. Only paths in TORBOX_WRITES, and only from the tab's buttons."""
     if path not in TORBOX_WRITES:
         raise ValueError("not an allowed TorBox change")
+    spend()
     req = urllib.request.Request(TORBOX_API + path, data=body, method=method, headers={
         "Authorization": "Bearer " + TORBOX_KEY, "Accept": "application/json", "User-Agent": "aiostreams-live-flows", "Content-Type": content_type})
     try:
         with _opener.open(req, timeout=60) as r:
-            out = json.load(r)
+            out = parse_json(read_all(r, CHANGE_MAX))
     except urllib.error.HTTPError as e:
-        if e.code in (401, 403):
-            raise TorBoxRefused() from None
-        try:
-            out = json.load(e)
-        except ValueError:
-            raise ValueError(f"status {e.code}") from None
+        with e:
+            if e.code in (401, 403):
+                raise TorBoxRefused() from None
+            try:
+                out = parse_json(read_all(e, ERROR_MAX))
+            except (OSError, ValueError, http.client.HTTPException):
+                raise TorBoxSaid(f"TorBox answered {e.code}") from None
         if not isinstance(out, dict):
-            raise ValueError(f"status {e.code}") from None
-        raise TorBoxSaid(str(out.get("detail") or out.get("error") or f"TorBox answered {e.code}")[:200]) from None
+            raise TorBoxSaid(f"TorBox answered {e.code}") from None
+        raise TorBoxSaid(why(out) or f"TorBox answered {e.code}") from None
+    finally:
+        # The next read shows the change. Also after an error: TorBox may have made it and only the answer got lost.
+        forget("tb:mylist", "tb:queued", "tb:me")
     if not isinstance(out, dict):
         raise ValueError("TorBox gave no answer")
-    if not out.get("success", True):
-        raise TorBoxSaid(str(out.get("detail") or out.get("error") or "TorBox said no")[:200])
-    with lock:
-        for k in ("tb:mylist", "tb:queued", "tb:me"):
-            _cache.pop(k, None)  # the next read shows the change
+    if out.get("success") is False:
+        raise TorBoxSaid(why(out) or "TorBox said no")
+    if out.get("success") is not True:
+        raise ValueError("TorBox gave no answer")
     return out
+
+
+def why(out):
+    """TorBox's own words, when they are words."""
+    return next((short(out[k], 200) for k in ("detail", "error") if isinstance(out.get(k), str) and out[k]), "")
 
 
 def torbox_multipart(path, fields, file=None):
     boundary = "liveflows" + hashlib.sha256(os.urandom(16)).hexdigest()[:24]
     parts = [f'--{boundary}\r\nContent-Disposition: form-data; name="{name}"\r\n\r\n{value}\r\n'.encode() for name, value in fields.items()]
     if file:
-        safe = "".join(c for c in file[0] if c.isalnum() or c in "._- ")[:120] or "upload.torrent"
+        safe = "".join(c for c in file[0] if c.isalnum() or c in "._- ") or "upload.torrent"
         parts.append(f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="{safe}"\r\nContent-Type: application/x-bittorrent\r\n\r\n'.encode() + file[1] + b"\r\n")
     parts.append(f"--{boundary}--\r\n".encode())
     return torbox_send("POST", path, b"".join(parts), "multipart/form-data; boundary=" + boundary)
@@ -422,8 +799,8 @@ def tab_enabled():
 
 
 def tab_controls():
-    """Buttons only behind a page password: they change the TorBox account, and anyone who can open the page could use them."""
-    return tab_enabled() and bool(PAGE_PASSWORD) and not DEMO
+    """Buttons and download links only with TORBOX_CONTROLS: everyone who knows the page password could use them."""
+    return TORBOX_CONTROLS and tab_enabled() and bool(PAGE_PASSWORD) and not DEMO
 
 
 def tb_num(v):
@@ -442,7 +819,7 @@ def tab_torrent(t, playing):
         "state": str(t.get("download_state") or ""), "down": tb_num(t.get("download_speed")), "up": tb_num(t.get("upload_speed")),
         "seeds": t.get("seeds"), "peers": t.get("peers"), "eta": t.get("eta"), "cached": t.get("cached"),
         "finished": t.get("download_finished"), "present": t.get("download_present"), "private": t.get("private"),
-        "created": t.get("created_at"), "cached_at": t.get("cached_at"), "tags": t.get("tags") or [],
+        "created": t.get("created_at"), "cached_at": t.get("cached_at"),
         "tracker_message": str(t.get("tracker_message") or "")[:300],
         # mylist leaves "magnet" empty; the info hash is all a magnet link needs.
         "magnet": t.get("magnet") or (f"magnet:?xt=urn:btih:{h}&dn={urllib.parse.quote(str(t.get('name') or ''))}" if h else ""),
@@ -471,79 +848,232 @@ def tab_state():
         queued = cached("tb:queued", TAB_CACHE, lambda: read("/queued/getqueued", {"type": "torrent"}) or [])
         out["queued"] = [{"id": q.get("id"), "name": str(q.get("name") or ""), "created": q.get("created_at")} for q in queued if isinstance(q, dict)]
     except TorBoxRefused:
-        _cache.pop("tb:mylist", None)
+        forget("tb:mylist")
         out["error"] = "TorBox refused the API key. Check TORBOX_API_KEY"
+    except TooMuch:
+        out["error"] = TORBOX_TOO_MUCH
     except (OSError, ValueError, AttributeError, TypeError):
         out["error"] = "Can't reach TorBox's API"
     return out
 
 
-def tab_link(torrent_id, file_id):
+class BadInput(Exception):
+    """The request itself is wrong. Its text is shown, so it never repeats what was sent."""
+
+
+def only(body, *names):
+    if set(body) - set(names):
+        raise BadInput("Unknown field")
+
+
+def whole_number(value, what, least=1):
+    """An ID as a number, or as the digits the page reads back from its own HTML."""
+    if isinstance(value, str) and re.fullmatch("0|[1-9][0-9]{0,15}", value):
+        value = int(value)
+    if type(value) is not int or not least <= value < 2**53:  # type(): True is an int too
+        raise BadInput(f"The {what} isn't valid")
+    return value
+
+
+def text(value, what, most, controls=False):
+    """Text as it is: not trimmed, shortened or made from something else."""
+    if not isinstance(value, str) or not value.strip():
+        raise BadInput(f"The {what} must be text")
+    if len(value) > most:
+        raise BadInput(f"The {what} is longer than {most} characters")
+    try:
+        value.encode()
+    except UnicodeEncodeError:
+        raise BadInput(f"The {what} isn't valid") from None
+    if not controls and re.search(r"[\x00-\x1f\x7f-\x9f]", value):
+        raise BadInput(f"The {what} has characters that aren't allowed")
+    return value
+
+
+def yes_or_no(body, name):
+    value = body.get(name, False)
+    if type(value) is not bool:
+        raise BadInput(f"{name} must be true or false")
+    return value
+
+
+def magnet_link(value):
+    text(value, "magnet link", MAGNET_MAX)
+    try:
+        fields = urllib.parse.parse_qsl(value[8:], max_num_fields=1000) if value.startswith("magnet:?") else []
+    except ValueError:
+        fields = []
+    hashes = (v for k, v in fields if re.fullmatch(r"xt(\.[0-9]+)?", k))
+    if not any(re.fullmatch("urn:btih:([0-9a-fA-F]{40}|[2-7a-zA-Z]{32})|urn:btmh:1220[0-9a-fA-F]{64}", h) for h in hashes):
+        raise BadInput("That isn't a magnet link for a torrent")
+    return value
+
+
+def bdecode(data):
+    """The one dictionary a .torrent file is. Reads front to back without recursion and stops at the first thing that is wrong."""
+    at, items, root, stack = 0, 0, None, []  # stack: [container, the key that waits for its value]
+    while at < len(data):
+        kind = data[at:at + 1]
+        if kind == b"e":
+            if not stack or stack[-1][1] is not None:
+                break
+            stack.pop()
+            at += 1
+            if not stack:
+                if at == len(data):
+                    return root
+                break
+            continue
+        items += 1
+        if items > TORRENT_ITEMS:
+            break
+        if kind in (b"d", b"l"):
+            value = {} if kind == b"d" else []
+            at += 1
+        elif kind == b"i":
+            found = re.compile(rb"i(0|-?[1-9][0-9]{0,19})e").match(data, at)
+            if not found:
+                break
+            value, at = int(found[1]), found.end()
+        else:
+            found = re.compile(rb"(0|[1-9][0-9]{0,7}):").match(data, at)
+            if not found or found.end() + int(found[1]) > len(data):
+                break
+            at = found.end() + int(found[1])
+            value = data[found.end():at]
+        if not stack:
+            if kind != b"d":
+                break
+            root = value
+        elif isinstance(stack[-1][0], list):
+            stack[-1][0].append(value)
+        elif stack[-1][1] is None:
+            if not isinstance(value, bytes) or value in stack[-1][0]:
+                break
+            stack[-1][1] = value
+            continue
+        else:
+            stack[-1][0][stack[-1][1]], stack[-1][1] = value, None
+        if kind in (b"d", b"l"):
+            if len(stack) >= TORRENT_DEPTH:
+                break
+            stack.append([value, None])
+    raise BadInput("That isn't a valid .torrent file")
+
+
+def torrent_file(value):
+    """(name, bytes) of an uploaded .torrent that has what every one of them has."""
+    if not isinstance(value, dict):
+        raise BadInput("The file isn't valid")
+    only(value, "name", "data")
+    name, data = text(value.get("name"), "file name", FILE_NAME_MAX), value.get("data")
+    if not isinstance(data, str):
+        raise BadInput("The file isn't valid")
+    if len(data) > (TORRENT_MAX + 2) // 3 * 4:
+        raise BadInput("The .torrent file is over 5 MB")
+    try:
+        data = base64.b64decode(data, validate=True)
+    except ValueError:
+        raise BadInput("The file isn't valid") from None
+    if len(data) > TORRENT_MAX:
+        raise BadInput("The .torrent file is over 5 MB")
+    info = bdecode(data).get(b"info")
+    good = isinstance(info, dict) and isinstance(info.get(b"name"), bytes) and isinstance(info.get(b"piece length"), int) and info[b"piece length"] > 0
+    if good:
+        pieces, size, files = info.get(b"pieces"), info.get(b"length"), info.get(b"files")
+        first = isinstance(pieces, bytes) and len(pieces) % 20 == 0 and (isinstance(size, int) and size >= 0) != (isinstance(files, list) and len(files) > 0)
+        second = info.get(b"meta version") == 2 and isinstance(info.get(b"file tree"), dict)
+        good = first or second
+    if not good:
+        raise BadInput("That isn't a valid .torrent file")
+    return name, data
+
+
+def short(value, most=120):
+    """For messages only."""
+    return value if len(value) <= most else value[:most - 1] + "…"
+
+
+def tab_link(body):
     """A download link for one file, or a zip of all. TorBox makes the link; the key never goes to the browser."""
-    params = {"token": TORBOX_KEY, "torrent_id": int(torrent_id), "redirect": "false"}
-    if file_id not in (None, "", "zip"):
-        params["file_id"] = int(file_id)
-    else:
+    only(body, "torrent", "file")
+    params = {"token": TORBOX_KEY, "torrent_id": whole_number(body.get("torrent"), "torrent ID"), "redirect": "false"}
+    if body.get("file") == "zip":
         params["zip_link"] = "true"
+    else:
+        params["file_id"] = whole_number(body.get("file"), "file ID", 0)
+    spend()
     data = torbox_get("/torrents/requestdl", params)
-    if not isinstance(data, str) or not data.startswith("https://"):
+    if not isinstance(data, str) or not re.fullmatch(r"https://[^\s\x00-\x1f\x7f]{1,8000}", data):
         raise ValueError("TorBox gave no link")
     return data
 
 
 def tab_action(body):
-    """One button press. Returns the text the page shows."""
-    op, item = str(body.get("op") or ""), body.get("id")
-    label = str(body.get("name") or item or "")[:120]
+    """One button press. Returns the text the page shows. Everything is checked before anything is counted or sent: each branch calls
+    torbox_send last."""
+    op = body.get("op")
+    if op == "add":
+        return tab_add(body)
+    if not isinstance(op, str) or op not in (*TORBOX_TORRENT_OPS, "queue_start", "queue_delete", "rename"):
+        raise BadInput("Unknown action")
+    only(body, "op", "id", "name", *(("new_name",) if op == "rename" else ()))
+    item = whole_number(body.get("id"), "ID")
+    # Only for the message. It is the torrent's own name, whatever is in it.
+    label = short(text(body["name"], "name", LABEL_MAX, controls=True) if body.get("name") not in (None, "") else str(item))
     if op in TORBOX_TORRENT_OPS:
-        torbox_send("POST", "/torrents/controltorrent", json.dumps({"torrent_id": int(item), "operation": op}).encode(), "application/json")
+        torbox_send("POST", "/torrents/controltorrent", json.dumps({"torrent_id": item, "operation": op}).encode(), "application/json")
         done = {"reannounce": "reannounced", "resume": "resumed", "delete": "deleted"}[op]
-    elif op in ("queue_start", "queue_delete"):
-        torbox_send("POST", "/queued/controlqueued", json.dumps({"queued_id": int(item), "operation": op.split("_", 1)[1]}).encode(), "application/json")
-        done = "started from the queue" if op == "queue_start" else "removed from the queue"
     elif op == "rename":
-        name = str(body.get("new_name") or "").strip()
-        if not name or len(name) > 300:
-            raise TorBoxSaid("The name must be 1 to 300 characters")
-        # edittorrent overwrites what it is sent: the current tags go along so a rename never wipes them.
-        tags = [str(t) for t in (body.get("tags") or [])][:50]
-        torbox_send("PUT", "/torrents/edittorrent", json.dumps({"torrent_id": int(item), "name": name, "tags": tags}).encode(), "application/json")
-        done = "renamed to " + name[:120]
-    elif op == "add":
-        magnet, f = body.get("magnet"), body.get("file")
-        file = (str(f.get("name") or "upload.torrent"), base64.b64decode(f.get("data") or "", validate=True)) if isinstance(f, dict) else None
-        if not magnet and not file:
-            raise TorBoxSaid("Give a magnet link or a .torrent file")
-        if magnet and not str(magnet).startswith("magnet:?"):
-            raise TorBoxSaid("That isn't a magnet link")
-        if file and len(file[1]) > 5 * 2**20:
-            raise TorBoxSaid("The .torrent file is over 5 MB")
-        seed = int(body.get("seed") or 1)
-        fields = {"seed": str(seed) if seed in (1, 2, 3) else "1", "allow_zip": "true"}
-        if magnet:
-            fields["magnet"] = str(magnet)[:8000]
-        if body.get("new_name"):
-            fields["name"] = str(body["new_name"])[:300]
-        if body.get("only_cached"):
-            fields["add_only_if_cached"] = "true"
-        if body.get("as_queued"):
-            fields["as_queued"] = "true"
-        out = torbox_multipart("/torrents/createtorrent", fields, file)
-        detail = str(out.get("detail") or "Added")[:200]
-        event("info", "TorBox: added " + (str(body.get("new_name") or "") or (file[0] if file else "a magnet link"))[:120] + " · " + detail)
-        return detail
+        name = text(body.get("new_name"), "new name", RENAME_MAX)
+        kept = RENAME_REMOVED.sub("", name).strip()
+        if len(kept) < RENAME_MIN:
+            raise BadInput(f"The new name needs at least {RENAME_MIN} characters, not counting < > : \" / \\ | ? *")
+        # Only the ID and the name: edittorrent overwrites what it is sent and keeps what is left out, such as the tags.
+        torbox_send("PUT", "/torrents/edittorrent", json.dumps({"torrent_id": item, "name": name}).encode(), "application/json")
+        done = "renamed to " + short(kept)
     else:
-        raise TorBoxSaid("Unknown action")
+        torbox_send("POST", "/queued/controlqueued", json.dumps({"queued_id": item, "operation": op.split("_", 1)[1]}).encode(), "application/json")
+        done = "started from the queue" if op == "queue_start" else "removed from the queue"
     event("warn" if op in ("delete", "queue_delete") else "info", f"TorBox: {label} {done}")
     return f"{label} {done}"
+
+
+def tab_add(body):
+    only(body, "op", "magnet", "file", "new_name", "seed", "only_cached", "as_queued")
+    magnet, file = body.get("magnet"), body.get("file")
+    if (magnet is None) == (file is None):
+        raise BadInput("Give one magnet link or one .torrent file")
+    seed = body.get("seed", 1)
+    if type(seed) is not int or seed not in (1, 2, 3):
+        raise BadInput("The seeding choice isn't valid")
+    fields = {"seed": str(seed), "allow_zip": "true"}
+    if body.get("new_name") is not None:
+        fields["name"] = text(body["new_name"], "name", NAME_MAX)
+    if yes_or_no(body, "only_cached"):
+        fields["add_only_if_cached"] = "true"
+    if yes_or_no(body, "as_queued"):
+        fields["as_queued"] = "true"
+    if magnet is not None:
+        fields["magnet"] = magnet_link(magnet)
+    else:
+        file = torrent_file(file)
+    out = torbox_multipart("/torrents/createtorrent", fields, file)
+    detail = short(out["detail"], 200) if isinstance(out.get("detail"), str) and out["detail"] else "Added"
+    event("info", "TorBox: added " + short(fields.get("name") or (file[0] if file else "a magnet link")) + " · " + detail)
+    return detail
 
 
 @broken_answers
 def torbox_status_page():
     """TorBox's public status page (no key): the watched parts that aren't operational, and open notices about them."""
     req = urllib.request.Request(TORBOX_STATUS, headers={"Accept": "application/json", "User-Agent": "aiostreams-live-flows"})
-    with _opener.open(req, timeout=10) as r:
-        included = json.load(r).get("included") or []
+    try:
+        with _opener.open(req, timeout=10) as r:
+            included = parse_json(read_all(r, STATUS_MAX)).get("included") or []
+    except urllib.error.HTTPError as e:
+        e.close()
+        raise
     parts = {i.get("id"): (i.get("attributes") or {}).get("public_name") for i in included if i.get("type") == "status_page_resource"}
     issues = [{"name": a.get("public_name"), "status": a.get("status")} for a in
               ((i.get("attributes") or {}) for i in included if i.get("type") == "status_page_resource")
@@ -582,6 +1112,9 @@ def torbox_read():
            "account": None, "torrents": None, "error": None}
     try:
         out["status"] = demo.torbox_status() if demo else torbox_status_page()
+        _problems.discard("torbox status")
+    except TooMuch:
+        problem("torbox status", "TorBox's status page sent more data than Live Flows accepts")
     except (OSError, ValueError, AttributeError, TypeError):
         pass
     try:
@@ -590,6 +1123,8 @@ def torbox_read():
         out["torrents"] = torrent_counts(demo.torbox("/torrents/mylist") if demo else torbox_get("/torrents/mylist"))
     except TorBoxRefused:
         out["error"] = "TorBox refused the API key. Check TORBOX_API_KEY"
+    except TooMuch:
+        out["error"] = TORBOX_TOO_MUCH
     except (OSError, ValueError, AttributeError, TypeError):
         out["error"] = "Can't reach TorBox's API"
     return out
@@ -643,8 +1178,9 @@ def aio_get(path):
                     return None, _aio["error"] or "Waiting to retry the login"
                 new_session = True
             status, body, _h = aio_call(path, cookie=_aio["cookie"])
+            _problems.discard("size " + path)
             if status == 200:
-                data = json.loads(body).get("data")
+                data = parse_json(body).get("data")
                 if not isinstance(data, dict):
                     return None, unsupported()
                 return data, None
@@ -664,8 +1200,11 @@ def aio_get(path):
         return None, _aio["error"]
     except ValueError:
         return None, unsupported()
-    except OSError:
-        return None, UNREACHABLE
+    except TooMuch:
+        problem("size " + path, TOO_MUCH)
+        return None, TOO_MUCH
+    except OSError as e:
+        return None, connection_error(e)
 
 
 def read_version(fetch=True):
@@ -674,14 +1213,15 @@ def read_version(fetch=True):
             return demo.VERSION
         try:
             status, body, _h = aio_call("/status")
-            return (json.loads(body).get("data") or {}).get("version") if status == 200 else None
+            return (parse_json(body).get("data") or {}).get("version") if status == 200 else None
         except (OSError, ValueError, AttributeError):
             return None
     return cached("version", 300, read, fetch)
 
 
 def source_of(transport, url):
-    """Only this label leaves the program, never the URL. AIOStreams doesn't say which debrid service a stream uses."""
+    """Only this label leaves the program, never the URL. AIOStreams doesn't say which debrid service a stream uses. With
+    FLOWS_HIDE_VIEWERS a host without a name in FLOWS_SOURCE_NAMES is "Other": host names can be internal ones."""
     url = url or ""
     if transport == "usenet":
         key = "usenet"
@@ -692,7 +1232,9 @@ def source_of(transport, url):
             key = (urllib.parse.urlsplit(url).hostname or "other").lower()
         except ValueError:
             key = "other"
-    return SOURCE_NAMES.get(key) or {"usenet": "Usenet", "debrid": "Debrid", "other": "Other"}.get(key, key)
+    if HIDE and key not in BUILTIN_SOURCES and not SOURCE_NAMES.get(key):
+        key = "other"
+    return SOURCE_NAMES.get(key) or BUILTIN_SOURCES.get(key, key)
 
 
 def session_key(value):
@@ -887,7 +1429,7 @@ def poll():
     to_viewers = feed.get("total_bps", 0) * 8 / 1e6 if feed["ok"] else None
     history.append([int(time.time() * 1000), to_viewers])
     # When AIOStreams doesn't answer, waiting for every other read to time out too would only hold the page up.
-    fetch = feed["ok"] or feed["error"] != UNREACHABLE
+    fetch = feed["ok"] or feed["error"] not in (UNREACHABLE, UNTRUSTED)
     st = stats(fetch)
     section("traffic split", lambda: count_days(feed, st, fetch))
     version = read_version(fetch)
@@ -921,7 +1463,7 @@ def poller():
         except Exception as e:
             problem("poll", f"Collector error: {type(e).__name__}")
         if started - saved_at >= SAVE_EVERY:
-            save()
+            clean_saved() if HIDE and not DEMO else save()
             saved_at = started
         time.sleep(max(0.2, STEP - (time.monotonic() - started)))
 
@@ -945,9 +1487,15 @@ def host_allowed(header):
 class Handler(http.server.BaseHTTPRequestHandler):
     server_version = "live-flows"
     sys_version = ""
-    timeout = 30  # a connection that sends nothing doesn't hold its thread forever
+    timeout = 10  # for the whole request to come in, so a slow or silent connection can't hold its thread
+
+    def setup(self):
+        super().setup()
+        self.incoming = Deadline(self.rfile.detach(), self.connection, self.timeout)
+        self.rfile = io.BufferedReader(self.incoming)
 
     def send(self, code, kind, body, extra=()):
+        self.connection.settimeout(SEND_TIME)
         self.send_response(code)
         self.send_header("Content-Type", kind)
         self.send_header("Content-Length", str(len(body)))
@@ -960,17 +1508,18 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def allowed(self):
-        if not PAGE_PASSWORD:
-            return True
-        header = self.headers.get("Authorization", "")
-        if not header.startswith("Basic "):
-            return False
-        try:
-            given = base64.b64decode(header[6:], validate=True).partition(b":")[2]
-        except ValueError:
-            return False
-        return hmac.compare_digest(given, PAGE_PASSWORD.encode())
+    def let_in(self):
+        """True, or the answer is already sent."""
+        peer = peer_of(self.client_address[0], self.headers.get_all("X-Forwarded-For") or [])
+        good, wait = check_login(peer, self.headers.get("Authorization", ""))
+        if wait:
+            self.wait_first(wait, f"Too many wrong passwords. Try again in {wait} seconds")
+        elif not good:
+            self.send(401, "text/plain", b"password required", [("WWW-Authenticate", 'Basic realm="AIOStreams Live Flows", charset="UTF-8"')])
+        return good
+
+    def wait_first(self, seconds, text, code=429):
+        self.send(code, "application/json", json.dumps({"error": text}).encode(), [("Retry-After", str(seconds))])
 
     def do_GET(self):
         path = self.path.split("?", 1)[0]
@@ -986,8 +1535,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 self.send(200, "image/png", f.read())
         elif not host_allowed(self.headers.get("Host")):
             self.send(403, "text/plain", b"This host name isn't allowed. Set FLOWS_PASSWORD, or add the name to FLOWS_HOSTS")
-        elif not self.allowed():
-            self.send(401, "text/plain", b"password required", [("WWW-Authenticate", 'Basic realm="AIOStreams Live Flows", charset="UTF-8"')])
+        elif not self.let_in():
+            pass
         elif path == "/":
             with open(os.path.join(HERE, "index.html"), "rb") as f:
                 self.send(200, "text/html; charset=utf-8", f.read())
@@ -998,16 +1547,6 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.send(200, "application/json", body)
         elif path == "/api/torbox/state":
             self.send(200, "application/json", json.dumps(tab_state()).encode())
-        elif path == "/api/torbox/link":
-            q = urllib.parse.parse_qs(self.path.partition("?")[2])
-            if not tab_controls():
-                return self.send_json(403, {"error": "Download links need FLOWS_PASSWORD"})
-            try:
-                self.send_json(200, {"url": tab_link(q.get("t", [""])[0], q.get("f", [""])[0])})
-            except TorBoxRefused:
-                self.send_json(502, {"error": "TorBox refused the API key"})
-            except (OSError, ValueError):
-                self.send_json(502, {"error": "TorBox gave no link"})
         elif path == "/api/daily":
             with lock:
                 body = json.dumps({"days": sorted(daily.items()), "split": split}).encode()
@@ -1025,35 +1564,57 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.send(code, "application/json", json.dumps(data).encode())
 
     def do_POST(self):
-        """Only the TorBox tab's buttons. The page password is required, and so is a header no other site can send without asking."""
+        """Only the TorBox tab's buttons and download links. They need TORBOX_CONTROLS, the page password, and a header no other site
+        can send without asking."""
         path = self.path.split("?", 1)[0]
-        if path != "/api/torbox/action":
+        if path not in ("/api/torbox/action", "/api/torbox/link"):
             return self.send(404, "text/plain", b"not found")
-        if not self.allowed():
-            return self.send(401, "text/plain", b"password required", [("WWW-Authenticate", 'Basic realm="AIOStreams Live Flows", charset="UTF-8"')])
+        if not self.let_in():
+            return None
         if self.headers.get("X-Live-Flows") != "1":
             return self.send_json(403, {"error": "Missing header"})
         if not tab_controls():
-            return self.send_json(403, {"error": "The buttons need FLOWS_PASSWORD" if tab_enabled() and not DEMO else "Not available here"})
+            return self.send_json(403, {"error": "TorBox controls are off. Set TORBOX_CONTROLS=1 to allow them" if tab_enabled() and not DEMO else "Not available here"})
+        # Before the body is read: uploads are held in memory, and TorBox can take a minute to answer.
+        if not _actions.acquire(blocking=False):
+            return self.wait_first(5, "Other TorBox changes are still being made. Try again in a few seconds")
+        try:
+            return self.torbox_post(path)
+        finally:
+            _actions.release()
+
+    def torbox_post(self, path):
         try:
             n = int(self.headers.get("Content-Length") or 0)
             if n < 0:
                 raise ValueError("length")
             if n > 8 * 2**20:
                 return self.send_json(413, {"error": "Too large"})
-            body = json.loads(self.rfile.read(n) or b"{}")
+            self.incoming.ends = clock() + BODY_TIME
+            body = parse_json(self.rfile.read(n) or b"{}")
             if not isinstance(body, dict):
                 raise ValueError("body")
         except ValueError:
             return self.send_json(400, {"error": "Bad request"})
         try:
+            if path == "/api/torbox/link":
+                try:
+                    return self.send_json(200, {"url": tab_link(body)})
+                except ValueError:
+                    return self.send_json(502, {"error": "TorBox gave no link"})
             return self.send_json(200, {"ok": True, "detail": tab_action(body)})
+        except BadInput as e:
+            return self.send_json(400, {"error": str(e)})
+        except Limited as e:
+            return self.wait_first(e.wait, f"Too many TorBox changes and links in a short time. Try again in {e.wait} seconds")
         except TorBoxRefused:
             return self.send_json(502, {"error": "TorBox refused the API key"})
+        except TooMuch:
+            return self.send_json(502, {"error": TORBOX_TOO_MUCH})
         except TorBoxSaid as e:
             return self.send_json(502, {"error": str(e)})
-        except (TypeError, ValueError, binascii.Error):
-            return self.send_json(400, {"error": "Bad request"})
+        except (TypeError, ValueError):  # what was sent is checked by now, so this is about the answer
+            return self.send_json(502, {"error": "TorBox gave an answer that Live Flows doesn't understand"})
         except OSError:
             return self.send_json(502, {"error": "Can't reach TorBox's API"})
 
@@ -1061,29 +1622,103 @@ class Handler(http.server.BaseHTTPRequestHandler):
         pass
 
 
-class Server(socketserver.ThreadingMixIn, http.server.HTTPServer):
-    daemon_threads = True
+class BusyHandler(Handler):
+    """For the spare handlers: says that there are too many requests, but still answers the health check."""
+    timeout = 2
+
+    def do_GET(self):
+        if self.path.split("?", 1)[0] == "/health":
+            return super().do_GET()
+        return self.wait_first(2, "Too many requests at the same time", 503)
+
+    def do_POST(self):
+        self.wait_first(2, "Too many requests at the same time", 503)
+
+
+class Server(http.server.HTTPServer):
+    """One daemon thread per request like ThreadingHTTPServer, but never more than there is room for: that is settled before a thread
+    starts. Stopping doesn't wait for them."""
+    request_queue_size = BACKLOG
+
+    def __init__(self, address, handler, handlers=HANDLERS, spare=SPARE_HANDLERS):
+        self.room = [(threading.BoundedSemaphore(handlers), handler), (threading.BoundedSemaphore(spare), BusyHandler)]
+        super().__init__(address, handler)
+
+    def process_request(self, request, client_address):
+        for slots, handler in self.room:
+            if slots.acquire(blocking=False):
+                break
+        else:
+            return self.turn_away(request)
+        try:
+            threading.Thread(target=self.work, args=(request, client_address, slots, handler), daemon=True).start()
+        except BaseException:
+            slots.release()
+            raise  # the caller closes the connection
+        return None
+
+    def work(self, request, client_address, slots, handler):
+        try:
+            try:
+                handler(request, client_address, self)
+            except Exception:
+                self.handle_error(request, client_address)
+            finally:
+                self.shutdown_request(request)
+        finally:
+            slots.release()
+
+    def turn_away(self, request):
+        """Even the spare handlers are taken. This runs in the thread that accepts connections, so it never waits."""
+        try:
+            request.setblocking(False)
+            request.send(b"HTTP/1.0 503 Service Unavailable\r\nRetry-After: 2\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+        except OSError:
+            pass
+        self.shutdown_request(request)
+
+    def handle_error(self, request, client_address):
+        """A browser that went away is normal. Anything else is logged without its text or the address, at most once a minute."""
+        e = sys.exc_info()[1]
+        if isinstance(e, (ConnectionError, TimeoutError)):
+            return
+        with _limit_lock:
+            if _failed_requests.wait():
+                return
+            _failed_requests.add()
+        log(f"A request failed: {type(e).__name__}")
 
 
 def config_problem():
     if DEMO:
         return None
-    missing = [n for n, v in (("AIOSTREAMS_URL", AIO_URL), ("AIOSTREAMS_USER", AIO_USER), ("AIOSTREAMS_PASSWORD", AIO_PASSWORD)) if not v]
+    needed = (("AIOSTREAMS_URL", AIO_URL), ("AIOSTREAMS_USER", AIO_USER), ("AIOSTREAMS_PASSWORD", AIO_PASSWORD), ("FLOWS_PASSWORD", PAGE_PASSWORD))
+    missing = [n for n, v in needed if not v.strip()]
     if missing:
-        return "Missing " + ", ".join(missing) + ". Set them, or set FLOWS_DEMO=1 to try the page with simulated data."
+        why = " FLOWS_PASSWORD is the password for opening this page, which shows who is watching what." if "FLOWS_PASSWORD" in missing else ""
+        return "Missing " + ", ".join(missing) + ". Set them, or set FLOWS_DEMO=1 to try the page with simulated data." + why
     try:
         url = urllib.parse.urlsplit(AIO_URL)
         good = url.scheme in ("http", "https") and url.hostname and url.port != 0
     except ValueError:
         good = False
+    # None of these repeat the address: it could hold a password.
     if not good:
-        return "AIOSTREAMS_URL must be a full address, such as http://aiostreams:3000"
+        return "AIOSTREAMS_URL must be a full address, such as https://aiostreams.example.org"
+    if "@" in url.netloc:
+        return "AIOSTREAMS_URL must not contain a login. Use AIOSTREAMS_USER and AIOSTREAMS_PASSWORD"
+    if TRUSTED_PROXIES is None:
+        return "FLOWS_TRUSTED_PROXIES must be IP addresses or ranges separated by commas, such as 192.0.2.10 or 192.0.2.0/24"
+    if url.scheme == "http" and not AIO_ALLOW_HTTP:
+        return ("AIOSTREAMS_URL uses http://, which sends the admin login unencrypted. Use an https:// address, or set AIOSTREAMS_ALLOW_HTTP=1 "
+                "if the connection stays on a private Docker network where you trust every container.")
     return None
 
 
 def open_to_network():
-    """The image sets FLOWS_IN_CONTAINER: there Docker's port setting decides who can connect."""
-    if PAGE_PASSWORD or DEMO or env_on("FLOWS_IN_CONTAINER") or BIND == "localhost":
+    """Plain HTTP that other devices can reach: a page password doesn't help against someone reading along. Not in the demo, which has
+    nothing private, nor in the image, where Docker's port setting decides who can connect."""
+    if DEMO or env_on("FLOWS_IN_CONTAINER") or BIND == "localhost":
         return False
     try:
         return not ipaddress.ip_address(BIND).is_loopback
@@ -1113,10 +1748,14 @@ if __name__ == "__main__":
         load()
     signal.signal(signal.SIGTERM, stop)
     log(f"AIOStreams Live Flows on {BIND}:{PORT}" + (" (demo data)" if DEMO else ""))
+    if not DEMO and AIO_URL.lower().startswith("http:"):
+        log("AIOSTREAMS_ALLOW_HTTP is on: the AIOStreams login is sent unencrypted")
     if open_to_network():
-        log("Warning: other devices on your network can open this page without a password. Set FLOWS_PASSWORD, or FLOWS_BIND=127.0.0.1")
+        log("Warning: other devices can connect over plain HTTP, which sends the page password and viewer data unencrypted. Use FLOWS_BIND=127.0.0.1 with an SSH tunnel or HTTPS at a reverse proxy")
     # Said either way, so a key that never reached the container shows up in the container's log.
     log("TorBox on" if TORBOX_KEY or DEMO else "TorBox off: no TORBOX_API_KEY in the container")
+    if tab_controls():
+        log("TorBox controls on: everyone with the page password can change the TorBox account")
     threading.Thread(target=poller, daemon=True).start()
     if TORBOX_KEY or DEMO:
         threading.Thread(target=torbox_loop, daemon=True).start()

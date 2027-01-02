@@ -140,9 +140,41 @@ jobs:
           bash scripts/smoke.sh layout "$DIGEST" "$PLATFORM" source | tee smoke.txt
           tail -n 1 smoke.txt >> "$GITHUB_STEP_SUMMARY"
 
+  # Updates a real 0.5.0 installation to the scanned file with Docker Compose and goes back, on the same volume.
+  upgrade:
+    needs: [test, image]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: amd64
+            runner: ubuntu-24.04
+          - platform: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    steps:
+      # With the history, for the compose.yaml of 0.5.0 and of the commit that was built.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: image
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: scan-record
+          path: record
+      - env:
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          python3 -u scripts/upgrade.py image.tar record/result.json "$PLATFORM" | tee upgrade.txt
+          tail -n 1 upgrade.txt >> "$GITHUB_STEP_SUMMARY"
+
   # Copies the same file to the registry. Nothing is built again.
   publish:
-    needs: [test, image, smoke]
+    needs: [test, image, smoke, upgrade]
     if: needs.test.outputs.version != ''
     runs-on: ubuntu-latest
     # One at a time, over all runs, because each one looks at latest before it moves it. Without queue: max a third run would cancel the waiting one.

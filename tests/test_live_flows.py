@@ -16,6 +16,7 @@ import socket
 import ssl
 import subprocess
 import sys
+import tarfile
 import tempfile
 import threading
 import time
@@ -27,7 +28,9 @@ import urllib.request
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "app"))
 import live_flows as lf  # noqa: E402
 sys.path.insert(1, os.path.join(os.path.dirname(__file__), "..", "scripts"))
+import mock_aiostreams  # noqa: E402
 import release  # noqa: E402
+import upgrade  # noqa: E402
 
 SECRET_URL = "https://stream.example.net/stream/SECRET-TOKEN/file.mkv"
 LIVE = {"streams": [
@@ -1744,9 +1747,10 @@ class Release(unittest.TestCase):
             workflow = f.read()
         before, publish = workflow.split("\n  publish:\n")
         build, smoke = before.split("\n  smoke:\n")
+        smoke, update = smoke.split("\n  upgrade:\n")
         for word in ("packages: write", "secrets.", "skopeo", "push: "):
             self.assertNotIn(word, before)
-        self.assertIn("    needs: [test, image, smoke]\n    if: needs.test.outputs.version != ''\n", publish)
+        self.assertIn("    needs: [test, image, smoke, upgrade]\n    if: needs.test.outputs.version != ''\n", publish)
         self.assertIn("    concurrency:\n      group: publish\n      queue: max\n", publish)
         self.assertEqual(workflow.count("build-push-action"), 1)
         # The same file, by the digest from the build, is scanned, run and published.
@@ -1756,7 +1760,14 @@ class Release(unittest.TestCase):
             self.assertIn("DIGEST: ${{ needs.image.outputs.digest }}", job)
             self.assertIn("tar -xf image.tar -C layout", job)
             self.assertIn(command, job)
-        self.assertEqual(re.findall(r"platform: (\w+)\n +runner: (\S+)", smoke), [("amd64", "ubuntu-24.04"), ("arm64", "ubuntu-24.04-arm")])
+        for job in (smoke, update):
+            self.assertEqual(re.findall(r"platform: (\w+)\n +runner: (\S+)", job), [("amd64", "ubuntu-24.04"), ("arm64", "ubuntu-24.04-arm")])
+        # The update test compares the same file with the scan record of the same run.
+        self.assertIn("    needs: [test, image]\n", update)
+        self.assertIn("name: image\n", update)
+        self.assertIn("name: scan-record\n          path: record\n", update)
+        self.assertIn('scripts/upgrade.py image.tar record/result.json "$PLATFORM"', update)
+        self.assertIn("fetch-depth: 0\n", update)
         with open(os.path.join(ROOT, "scripts", "smoke.sh"), encoding="utf-8") as f:
             script = f.read()
         self.assertIn("image=$registry/flows@$digest\n", script)
@@ -1768,12 +1779,249 @@ class Release(unittest.TestCase):
         for used in re.findall(r"uses: (.*)", workflow):
             self.assertRegex(used, r"^[\w./-]+@[0-9a-f]{40} # v\d")
 
+    def test_smoke_removes_the_volume_of_its_registry(self):
+        with open(os.path.join(ROOT, "scripts", "smoke.sh"), encoding="utf-8") as f:
+            self.assertIn('docker rm -f -v "$name" "$name-registry"', f.read())
+
     def test_the_base_image_is_pinned(self):
         with open(os.path.join(ROOT, "Dockerfile"), encoding="utf-8") as f:
             docker = f.read()
         self.assertEqual(len(re.findall(r"(?m)^FROM ", docker)), 1)
         self.assertRegex(docker, r"(?m)^FROM python:3\.13-alpine@sha256:[0-9a-f]{64}$")
         self.assertIn("\nRUN apk upgrade --no-cache\n", docker)
+
+
+class FakeDocker:
+    """Stands in for every command upgrade.py runs, and for the web address of the container. Keeps what it is told to make."""
+
+    def __init__(self, fail_at=None, lose_days=False, writes=False, open_to_all=False, sick=False):
+        self.fail_at, self.lose_days, self.writes, self.open_to_all, self.sick = fail_at, lose_days, writes, open_to_all, sick
+        # Somebody else's, with names that look alike.
+        self.things = {"container": {"aiostreams-live-flows": {}, "x-NAME-app": {}, "NAME-app2": {}}, "volume": {"live-flows_live-flows-data": {}, "NAME_live-flows-data2": {}}, "network": {"aiostreams_default": {}}}
+        self.others = {kind: set(names) for kind, names in self.things.items()}
+        self.commands, self.saved, self.mock, self.secrets, self.image = [], {}, [], [], None
+
+    def rename(self, run):
+        for store in (self.things, self.others):
+            for kind in store:
+                store[kind] = {n.replace("NAME", run.name): {} for n in store[kind]} if store is self.things else {n.replace("NAME", run.name) for n in store[kind]}
+        self.app, self.volume, self.secrets, self.login = run.app, run.volume, [run.aio_password, run.page_password, run.login, run.aio_user], run.login
+
+    def run(self, command, env=None, **_more):
+        command = list(command)
+        self.commands.append(command)
+        for secret in self.secrets:
+            assert secret not in " ".join(command), "a password in a command"
+        assert not any(k.startswith("FLOWS_") for k in env), "settings from outside"
+        cleaning = command[:3] in (["docker", "rm", "-f"], ["docker", "volume", "rm"], ["docker", "network", "rm"])
+        if len(self.commands) - 1 == self.fail_at and not cleaning:
+            return subprocess.CompletedProcess(command, 1, "", "it broke: " + " ".join(self.secrets))
+        out = self.answer(list(command), env)
+        return subprocess.CompletedProcess(command, 0 if out is not None else 1, out or "", "")
+
+    def answer(self, c, env):
+        if c[0] == "git":
+            return "services: {}"
+        if c[0] == "skopeo":
+            return ""
+        c = c[1:]
+        if c[0] == "compose":
+            folder = c[c.index("--project-directory") + 1]
+            action = c[c.index("-f", c.index("-f") + 1) + 2:]
+            with open(os.path.join(folder, "test.yaml"), encoding="utf-8") as f:
+                image, name = re.search(r'image: "(.*)"[^$]*container_name: (.*)', f.read()).groups()
+            if action == ["config", "--format", "json"]:
+                with open(os.path.join(folder, ".env"), encoding="utf-8") as f:
+                    network = re.search("AIOSTREAMS_NETWORK=(.*)", f.read())[1]
+                return json.dumps({"services": {"live-flows": {"image": image, "container_name": name, "ports": [{"host_ip": "127.0.0.1", "target": 8300}], "volumes": [{"source": "live-flows-data"}]}},
+                                   "volumes": {"live-flows-data": {"name": c[c.index("--project-name") + 1] + "_live-flows-data"}}, "networks": {"aiostreams": {"name": network}}})
+            if action == ["up", "-d"]:
+                self.image = image
+                self.things["container"][name] = self.things["volume"].setdefault(self.volume, {}) and {}
+                if self.lose_days and len(self.mock) != 3:
+                    self.saved = {}
+                self.saved.update(self.mock)
+            return ""
+        if c[:2] == ["network", "create"]:
+            self.things["network"][c[2]] = {}
+            return ""
+        if c[0] == "run":
+            self.things["container"][c[c.index("--name") + 1]] = {}
+            if "MOCK_DAYS" in env:
+                self.mock = [tuple(d) for d in json.loads(env["MOCK_DAYS"])]
+            return ""
+        if c[0] in ("ps", "volume", "network") and c[1] in ("-a", "ls"):
+            kind, part = "container" if c[0] == "ps" else c[0], c[-1].removeprefix("name=")
+            return "\n".join(n for n in self.things[kind] if part in n)
+        if c[0] == "rm" or c[:2] in (["volume", "rm"], ["network", "rm"]):
+            del self.things["container" if c[0] == "rm" else c[0]][c[-1]]
+            return ""
+        if c[0] == "port":
+            return "127.0.0.1:5"
+        if c[0] == "exec":
+            return json.dumps({"daily": sorted(self.saved.items()), "split": {str(t): {"Debrid": b} for t, b in self.saved.items()}}) if c[1] == self.app else "200"
+        if c[0] == "logs":
+            return "UNEXPECTED POST /api/v1/streams/stop" if self.writes else "the log " + " ".join(self.secrets)
+        if c[:2] == ["image", "inspect"]:
+            return json.dumps([self.image])
+        if c[0] == "inspect":
+            return {"{{.Image}}": "id", "{{json .Mounts}}": json.dumps([{"Name": self.volume, "Destination": "/data"}])}.get(c[2], "running unhealthy 0" if self.sick else "running healthy 0")
+        return "same"
+
+    def fetch(self, url, login=None):
+        path = url.removeprefix("http://127.0.0.1:5")
+        if path != "/v2/" and login != self.login and not self.open_to_all:
+            return 401, b""
+        return 200, json.dumps({"viewers": {"ok": True}, "days": sorted(self.saved.items()), "split": {str(t): {"Debrid": b} for t, b in self.saved.items()}}).encode()
+
+
+class UpgradeTest(Release):
+    """scripts/upgrade.py without Docker."""
+
+    def archive(self, **change):
+        digest, each = self.image(revision="c0")
+        record = {"passed": True, "digest": digest, "platforms": {p: {"digest": d} for p, d in each.items()}, **change}
+        tar, result = os.path.join(self.dir.name, "image.tar"), os.path.join(self.record, "result.json")
+        with tarfile.open(tar, "w") as t:
+            t.add(self.layout, ".")
+        with open(result, "w", encoding="utf-8") as f:
+            json.dump(record, f)
+        return tar, result, digest, each
+
+    def main(self, docker, platform="arm64"):
+        """Runs the whole program. Returns (whether it passed, what it printed)."""
+        tar, result, _, _ = self.archive()
+        real, out, clock = upgrade.Upgrade.__init__, io.StringIO(), FastClock()
+
+        def init(run, *args):
+            real(run, *args)
+            docker.rename(run)
+        with contextlib.ExitStack() as patches:
+            for patch in (unittest.mock.patch.object(upgrade.Upgrade, "__init__", init), unittest.mock.patch.object(upgrade.subprocess, "run", docker.run), unittest.mock.patch.object(upgrade.signal, "signal"),
+                          unittest.mock.patch.object(upgrade.Upgrade, "fetch", lambda _run, *args: docker.fetch(*args)), unittest.mock.patch.object(upgrade.time, "sleep", clock.sleep),
+                          unittest.mock.patch.object(upgrade.time, "monotonic", clock.monotonic),
+                          unittest.mock.patch.dict(os.environ, {"FLOWS_PASSWORD": "from outside"}), contextlib.redirect_stdout(out)):
+                patches.enter_context(patch)
+            try:
+                upgrade.main([tar, result, platform])
+                passed = True
+            except SystemExit:
+                passed = False
+        for secret in docker.secrets:
+            self.assertNotIn(secret, out.getvalue())
+        self.assertEqual({kind: set(names) for kind, names in docker.things.items()}, docker.others, out.getvalue())
+        return passed, out.getvalue()
+
+    def test_the_whole_way(self):
+        for platform in ("amd64", "arm64"):
+            docker = FakeDocker()
+            passed, said = self.main(docker, platform)
+            self.assertTrue(passed, said)
+            _, _, whole, each = self.archive()
+            for line in (upgrade.OLD_DIGESTS[platform], whole, each[platform], "Back on 0.5.0", "Everything this test made is removed"):
+                self.assertIn(line, said)
+            self.assertTrue(said.splitlines()[-1].startswith(f"Passed linux/{platform} `{each[platform]}`"))
+            self.assertEqual([c[4].partition(":")[0] for c in docker.commands if c[0] == "git"], [upgrade.OLD_COMMIT, "c0", upgrade.OLD_COMMIT])
+            self.assertEqual(sorted(docker.saved.values()), [3_000_000_003, 4_000_000_004, 5_000_000_005, 6_000_000_006])
+
+    def test_it_cleans_up_wherever_it_fails(self):
+        whole = FakeDocker()
+        self.main(whole)
+        cleaning = len(whole.commands) - 10  # a look and a removal for each of the five
+        for n in range(cleaning):
+            if whole.commands[n][:2] == ["docker", "exec"] or whole.commands[n][:3] in (["docker", "rm", "-f"], ["docker", "volume", "rm"], ["docker", "network", "rm"]):
+                continue  # asked again until the time is over, or the mock making room for the next one
+            passed, said = self.main(FakeDocker(fail_at=n))
+            self.assertFalse(passed, whole.commands[n])
+            self.assertIn("FAILED", said)
+            self.assertNotIn("Passed", said)
+        with self.assertRaisesRegex(AssertionError, "FAILED  Not removed:\ncontainer flows-upgrade-[0-9a-f]+-app: "):  # from main(): it is still there, and it says so
+            self.main(FakeDocker(fail_at=cleaning))
+
+    def test_what_it_notices(self):
+        for problem, want in (({"lose_days": True}, "Expected"), ({"writes": True}, "asked AIOStreams for something else"), ({"open_to_all": True}, "answered 200 without a password"), ({"sick": True}, "running unhealthy")):
+            passed, said = self.main(FakeDocker(**problem))
+            self.assertFalse(passed, problem)
+            self.assertIn(want, said)
+            self.assertIn("--- Log of Live Flows", said)
+
+    def test_another_file_than_the_scanned_one_is_refused(self):
+        _, _, digest, each = self.archive()
+        other = "sha256:" + "0" * 64
+        for change in ({"passed": False}, {"digest": other}, {"platforms": {"amd64": {"digest": each["amd64"]}, "arm64": {"digest": other}}}):
+            tar, result, _, _ = self.archive(**change)
+            with tempfile.TemporaryDirectory() as folder, self.assertRaises((upgrade.Failed, SystemExit), msg=change):
+                upgrade.unpack(tar, result, "amd64", folder)
+        tar, result, _, _ = self.archive()
+        with tempfile.TemporaryDirectory() as folder:
+            self.assertEqual(upgrade.unpack(tar, result, "arm64", folder)[1:], (digest, each["arm64"], "c0"))
+        layer = release.read(release.blob(self.layout, each["arm64"]))["layers"][1]["digest"]
+        with open(os.path.join(self.layout, "blobs", "sha256", layer[7:]), "ab") as f:
+            f.write(b" ")
+        with tarfile.open(tar, "w") as t:
+            t.add(self.layout, ".")
+        with tempfile.TemporaryDirectory() as folder, self.assertRaisesRegex(SystemExit, "Damaged"):
+            upgrade.unpack(tar, result, "amd64", folder)
+
+    def test_the_old_image_is_the_one_in_the_checklist(self):
+        with open(os.path.join(ROOT, "docs", "docker-smoke-test.md"), encoding="utf-8") as f:
+            row = re.search(r"^\| 0\.5\.0 \| `(.*?)` \| `(.*?)` \| `(.*?)` \|", f.read(), re.M)
+        self.assertEqual(upgrade.OLD_DIGESTS, {"amd64": row[2], "arm64": row[3]})
+
+
+for _name in [n for n in vars(Release) if n.startswith("test_")]:
+    setattr(UpgradeTest, _name, None)
+del _name
+
+
+class FastClock:
+    """Waiting takes no time."""
+    now = 0
+
+    def monotonic(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.now += seconds
+
+
+class MockAio(Base):
+    """The mock AIOStreams of the update test, read by Live Flows itself."""
+
+    def setUp(self):
+        super().setUp()
+        day = int(time.time() * 1000) // lf.DAY_MS * lf.DAY_MS - 2 * lf.DAY_MS
+        self.days = [[day, 7]]
+        for name, value in (("DAYS", self.days), ("LOGIN", {"username": lf.AIO_USER, "password": lf.AIO_PASSWORD})):
+            patch = unittest.mock.patch.object(mock_aiostreams, name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), mock_aiostreams.Mock)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        lf.AIO_URL = f"http://127.0.0.1:{server.server_address[1]}"
+
+    def test_live_flows_can_read_all_of_it(self):
+        with contextlib.redirect_stdout(io.StringIO()) as said:
+            lf.poll()
+            for path in lf.READS:
+                self.assertEqual(lf.aio_get(path)[1], None, path)
+        self.assertEqual((lf.state["viewers"]["ok"], lf.state["version"]), (True, "mock"))
+        self.assertEqual((list(map(list, lf.daily.items())), lf.split[self.days[0][0]]), (self.days, {"Debrid": 7}))
+        self.assertNotIn("UNEXPECTED", said.getvalue())
+        self.assertFalse(lf._problems)
+
+    def test_it_refuses_and_logs_anything_else(self):
+        with contextlib.redirect_stdout(io.StringIO()) as said:
+            lf.AIO_PASSWORD = "wrong"
+            self.assertIsNone(lf.aio_get("/dashboard/streams/live")[0])
+            for method, path in (("POST", "/api/v1/dashboard/streams/stop"), ("DELETE", "/api/v1/dashboard/streams/live"), ("PUT", "/api/v1/x")):
+                with self.assertRaises(urllib.error.HTTPError) as e:
+                    urllib.request.urlopen(urllib.request.Request(lf.AIO_URL + path, method=method, data=b"{}"))
+                self.assertEqual(e.exception.code, 405)
+                e.exception.close()
+        self.assertEqual(said.getvalue().splitlines(), ["login refused", "UNEXPECTED POST /api/v1/dashboard/streams/stop", "UNEXPECTED DELETE /api/v1/dashboard/streams/live", "UNEXPECTED PUT /api/v1/x"])
 
 
 @unittest.skipUnless(shutil.which("openssl"), "needs openssl to make a certificate")

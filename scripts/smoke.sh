@@ -11,7 +11,7 @@ digest=$(python3 "$here/release.py" digest "$layout" "$whole" "$platform")
 name=flows-smoke-$platform-$$
 
 cleanup() {
-  docker rm -f "$name" "$name-registry" >/dev/null 2>&1 || true
+  docker rm -f -v "$name" "$name-registry" >/dev/null 2>&1 || true
   docker volume rm "$name" >/dev/null 2>&1 || true
 }
 trap cleanup EXIT

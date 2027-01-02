@@ -35,6 +35,31 @@ docker buildx rm flows
   - it stops by itself when asked to
 - [ ] If only the platform this machine isn't fails, and with a timeout, emulation is the likely reason. The workflow uses a real arm64 machine, so its result counts.
 
+## Before the release: update from 0.5.0 and back
+
+The workflow does this too, in `upgrade (amd64, …)` and `upgrade (arm64, …)`, with the file it just scanned. A release is only published after it passed.
+By hand, on Linux with Docker, Compose 2.24.4 or newer, Skopeo and Python 3.12 or newer, in a clone of the repo with its history:
+
+```bash
+RUN=53300177362   # a build-only run. GitHub keeps its image for a day, so save it in time
+gh run download $RUN -R pbalazs123/aiostreams-live-flows -n image -D check/image
+gh run download $RUN -R pbalazs123/aiostreams-live-flows -n scan-record -D check/scan-record
+python3 scripts/upgrade.py check/image/image.tar check/scan-record/result.json
+```
+
+- [ ] No line starts with "FAILED", and the last one starts with "Passed". This is what it does:
+  - it checks the file against the scan record, and starts 0.5.0 and the candidate by the digest of their platform, each with the `compose.yaml` of its own commit. A test-only
+    override sets the image, the container name and a free port on `127.0.0.1`
+  - 0.5.0 reads three days of traffic from a mock AIOStreams and saves them. Then the mock forgets those days, so later they can only come from the volume
+  - after the update the candidate is healthy, answers 401 without the password and works with it, and has the three days plus a new one
+  - back on 0.5.0 all four days are there, on the same volume
+
+It makes its own Compose project, network, volume, registry and passwords, with names no other run has, and removes exactly those at the end, also when it
+fails. The downloaded images stay. It doesn't touch a Live Flows that runs on the same machine, and doesn't use its settings. If it fails, it shows the container states and logs without the
+passwords.
+
+## False alarms of the scan
+
 A false alarm goes into a `.grype.yaml` in the repo, with the reason. The report names everything that is ignored there:
 
 ```yaml
@@ -91,10 +116,10 @@ been started.
 
 ## Still open
 
-0.6.0 isn't released yet. The build, the scan and `smoke.sh` on both platforms run on GitHub for every push to `main`: look at the run of the commit that gets
+0.6.0 isn't released yet. The build, the scan, `smoke.sh` and `upgrade.py` on both platforms run on GitHub for every push to `main`: look at the run of the commit that gets
 the tag. These are left:
 
-- [ ] The update from 0.5.0 and the way back, with a password, test data and a volume made for it: the daily traffic is there after both
+- [ ] The first run of `upgrade.py` with Docker. Until now it only ran against a stand-in for Docker
 - [ ] The first `publish` run, which also shows that Skopeo copies the file with its digests unchanged
 - [ ] The queue between two `publish` runs. The decision about `latest` is covered by the tests, the waiting is GitHub's
 
@@ -103,7 +128,7 @@ the tag. These are left:
 - [ ] `docker compose config` names the missing setting when `AIOSTREAMS_URL`, `AIOSTREAMS_USER`, `AIOSTREAMS_PASSWORD` or `FLOWS_PASSWORD` is empty.
 - [ ] `docker compose ps` shows the container as healthy, and <http://127.0.0.1:8300> asks for the password.
 - [ ] From another device, port 8300 can't be opened.
-- [ ] Updating from 0.5.0 with the steps in the README keeps the chart and the daily traffic. So does going back.
+- [ ] Updating your own 0.5.0 with the steps in the README also keeps the chart of the last 15 minutes.
 - [ ] With `FLOWS_HIDE_VIEWERS=1`, the log reports no files that couldn't be cleaned.
 
 ## Which address arrives

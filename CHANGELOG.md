@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.6.0 (not released yet, planned for 2 January 2027)
+## 0.6.0 (2 January 2027)
 
 ### ⚠️ Before you update: change `.env`
 

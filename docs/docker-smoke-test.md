@@ -41,7 +41,7 @@ The workflow does this too, in `upgrade (amd64, …)` and `upgrade (arm64, …)`
 By hand, on Linux with Docker, Compose 2.24.4 or newer, Skopeo and Python 3.12 or newer, in a clone of the repo with its history:
 
 ```bash
-RUN=53300177362   # a build-only run. GitHub keeps its image for a day, so save it in time
+RUN=RUN_ID   # a build-only run, from the address of its page under Actions. GitHub keeps its image for a day, so save it in time
 gh run download $RUN -R pbalazs123/aiostreams-live-flows -n image -D check/image
 gh run download $RUN -R pbalazs123/aiostreams-live-flows -n scan-record -D check/scan-record
 python3 scripts/upgrade.py check/image/image.tar check/scan-record/result.json
@@ -69,7 +69,7 @@ ignore:
 
 ## After the release: the published image
 
-The digests are on the run's page under Actions, and in `result.json` in its `scan-record` file. Both are deleted after 90 days, so copy them to the
+Compare with the run of the tag, not with an earlier one: it builds a fresh image, which has digests of its own. They are on that run's page under Actions, and in `result.json` in its `scan-record` file. Both are deleted after 90 days, so copy them to the
 table below. Fill in the values of this release:
 
 ```bash
@@ -99,7 +99,7 @@ docker buildx imagetools inspect $IMAGE:latest
 | Image | All platforms | amd64 | arm64 | Scan |
 |---|---|---|---|---|
 | 0.5.0 | `sha256:e614b7e27c8ae3b1247f27753d8e453dabed3e346927fc52cbab670c01cfbe1f` | `sha256:fc7c0286c9bc7985e197618475ba04c331f29307e7afe41da60f079ef74a95de` | `sha256:4148ac671fa0a29a7835f31c9cdce411b3fa2e5ee14ba84b227876bb38c08f80` | 2 January 2027, Grype 0.124.0, same result on both: 18 high, 6 of them without a fix yet. The rest are fixed by Alpine updates 0.5.0 doesn't have |
-| 0.6.0 | | | | |
+| 0.6.0 | | | | From the run of the tag `v0.6.0` |
 
 ## The way back: 0.5.0
 
@@ -111,15 +111,16 @@ docker buildx imagetools inspect $IMAGE:latest
   for p in amd64 arm64; do docker pull --platform linux/$p $IMAGE:0.5.0 && docker rmi $IMAGE:0.5.0; done
   ```
 
-Last checked on 2 January 2027 without Docker: every part of both platforms was downloaded from the registry and matched its digest. It hasn't
-been started.
+Last checked on 2 January 2027 without Docker: every part of both platforms was downloaded from the registry and matched its digest. The amd64
+and arm64 images were also started, in the update test of run 53303201915 below.
 
-## Still open
+## State of 0.6.0
 
-0.6.0 isn't released yet. The build, the scan, `smoke.sh` and `upgrade.py` on both platforms run on GitHub for every push to `main`: look at the run of the commit that gets
-the tag. These are left:
+The build, the scan, `smoke.sh` and `upgrade.py` on both platforms run on GitHub for every push to `main`. Before tagging, look at the run of exactly that commit.
 
-- [ ] The first run of `upgrade.py` with Docker. Until now it only ran against a stand-in for Docker
+- [x] The first update from 0.5.0 and back with real Docker and Compose: passed on amd64 and arm64 on 2 January 2027, in
+      [run 53303201915](https://github.com/pbalazs123/aiostreams-live-flows/actions/runs/53303201915) of commit `d075277c93cf22d5f1e4be573b6c2920b9a4dbc0`. Same volume and daily totals throughout
+- [ ] The digests of the published 0.6.0 and `latest` are the ones in the scan record of the tag's own run
 - [ ] The first `publish` run, which also shows that Skopeo copies the file with its digests unchanged
 - [ ] The queue between two `publish` runs. The decision about `latest` is covered by the tests, the waiting is GitHub's
 

@@ -21,7 +21,7 @@
   <a href="#-features">Features</a> •
   <a href="#-try-it">Try It</a> •
   <a href="#-install">Install</a> •
-  <a href="#-settings">Settings</a> •
+  <a href="#%EF%B8%8F-settings">Settings</a> •
   <a href="#-privacy-and-security">Privacy and Security</a> •
   <a href="#-troubleshooting">Troubleshooting</a>
 </p>
@@ -29,8 +29,8 @@
 ---
 
 > [!IMPORTANT]
-> **0.6.0 isn't released yet, and this page already describes it.** The current release is 0.5.0: [install 0.5.0](#install-050-the-current-release).
-> Its features and settings are in [the 0.5.0 README](https://github.com/pbalazs123/aiostreams-live-flows/blob/v0.5.0/README.md).
+> **This page is for 0.6.0.** Coming from 0.5.0 or older? It needs [a few changes first](#%EF%B8%8F-update-from-050-or-older).
+> If the 0.6.0 files or image can't be downloaded yet, they are still being published: wait, or [install 0.5.0](#install-050-the-previous-release).
 
 <p align="center">
   <img src="assets/screenshots/dashboard-live.webp" alt="The dashboard running in demo mode: key figures, server load, addon health, the stream path and viewers update every 2 seconds, first in the Night theme and then in Day" width="900"/><br/>
@@ -72,27 +72,7 @@ Then open <http://127.0.0.1:8300>.
 
 ## 📦 Install
 
-### Install 0.5.0 (the current release)
-
-You need AIOStreams running in Docker with password login turned on. First do steps 1 and 2 [below](#install-060-pending), which are the same. Then take
-0.5.0's files and its own image. Use these lines and not step 3 of the 0.5.0 README, which downloads the files of 0.6.0 now:
-
-```bash
-mkdir aiostreams-live-flows && cd aiostreams-live-flows
-curl -fsSL https://raw.githubusercontent.com/pbalazs123/aiostreams-live-flows/v0.5.0/compose.yaml | sed 's|aiostreams-live-flows:latest|aiostreams-live-flows:0.5.0|' > compose.yaml
-curl -fsSL https://raw.githubusercontent.com/pbalazs123/aiostreams-live-flows/v0.5.0/.env.example -o .env
-chmod 600 .env
-nano .env
-```
-
-Set `AIOSTREAMS_NETWORK` to the network from step 2, `AIOSTREAMS_USER` and `AIOSTREAMS_PASSWORD` to the user from step 1, and `FLOWS_PASSWORD` to a new password for the
-page. 0.5.0 also starts without `FLOWS_PASSWORD`, but then the page opens without one. Start it with `docker compose up -d` and open <http://127.0.0.1:8300>.
-
-Already running 0.5.0? Keep your files as they are until 0.6.0 is out.
-
-### Install 0.6.0 (pending)
-
-**These steps don't work yet:** the `v0.6.0` files and the image `0.6.0` appear with the release.
+### Install 0.6.0
 
 You need AIOStreams running in Docker with password login turned on, and an HTTPS address for it. Without HTTPS, read
 [The connection to AIOStreams](#the-connection-to-aiostreams) first. Live Flows doesn't start until the address, the login and a page
@@ -125,6 +105,7 @@ nano .env
 
 Set all of these:
 
+- `FLOWS_VERSION`: `0.6.0`, the image that belongs to this `compose.yaml`
 - `AIOSTREAMS_URL`: AIOStreams' address, such as `https://aiostreams.example.org`
 - `AIOSTREAMS_NETWORK`: the network from step 2
 - `AIOSTREAMS_USER` and `AIOSTREAMS_PASSWORD`: the user from step 1
@@ -139,13 +120,29 @@ docker compose up -d
 Open <http://127.0.0.1:8300> on that machine and enter `FLOWS_PASSWORD`. Any username works. On a remote server, use an SSH tunnel:
 `ssh -L 8300:127.0.0.1:8300 you@server`, or [HTTPS at a reverse proxy](#keep-it-private).
 
-To update, run `docker compose pull && docker compose up -d`. When the [changelog](CHANGELOG.md) says `compose.yaml` changed,
-download the new release's file first (or copy the change into your own). With `FLOWS_VERSION` set, change that too. Coming from 0.5.0 or older? Follow the steps below. To remove it, run `docker compose down -v` (`-v` also deletes the
-saved data), then remove the `liveflows` user from AIOStreams.
+To update later, set `FLOWS_VERSION` to the new release and run `docker compose pull && docker compose up -d`. When the [changelog](CHANGELOG.md) says
+`compose.yaml` changed, download the new release's file first (or copy the change into your own). Coming from 0.5.0 or older? Follow
+[these steps](#%EF%B8%8F-update-from-050-or-older). To remove it, run `docker compose down -v` (`-v` also deletes the saved data), then remove the
+`liveflows` user from AIOStreams.
+
+### Install 0.5.0 (the previous release)
+
+Only for when 0.6.0 can't be downloaded yet. [Its own README](https://github.com/pbalazs123/aiostreams-live-flows/blob/v0.5.0/README.md) has its features and
+settings. First do steps 1 and 2 of [Install 0.6.0](#install-060), which are the same. Then take 0.5.0's files and its own image. Don't use step 3 of the
+0.5.0 README, because that downloads the files of a newer version:
+
+```bash
+mkdir aiostreams-live-flows && cd aiostreams-live-flows
+curl -fsSL https://raw.githubusercontent.com/pbalazs123/aiostreams-live-flows/v0.5.0/compose.yaml | sed 's|aiostreams-live-flows:latest|aiostreams-live-flows:0.5.0|' > compose.yaml
+curl -fsSL https://raw.githubusercontent.com/pbalazs123/aiostreams-live-flows/v0.5.0/.env.example -o .env
+chmod 600 .env
+nano .env
+```
+
+Set `AIOSTREAMS_NETWORK` to the network from step 2, `AIOSTREAMS_USER` and `AIOSTREAMS_PASSWORD` to the user from step 1, and `FLOWS_PASSWORD` to a new password for the
+page. 0.5.0 also starts without `FLOWS_PASSWORD`, but then the page opens without one. Start it with `docker compose up -d` and open <http://127.0.0.1:8300>.
 
 ### ⬆️ Update from 0.5.0 or older
-
-**Pending: these steps work once 0.6.0 is released.**
 
 0.6.0 doesn't start without changes to `.env` and a new `compose.yaml`. Your saved chart and daily traffic stay: both versions use the same
 `live-flows-data` volume. Do everything in the folder you installed it in, because Docker Compose names the volume after the folder. From
@@ -406,7 +403,10 @@ The TorBox figures were checked against one real TorBox account's answers on 15 
 The request count, AIOStreams' uptime and its own CPU and memory were written from AIOStreams 2.37.0's source code and haven't been checked against
 a real server yet.
 
-**Not tested yet:** the published image, `compose.yaml` and its volume on a real server (the [Docker smoke test](docs/docker-smoke-test.md) lists what to check); installing the app and the layout on real phones and tablets; arm64; real Usenet streams; debrid services other
+Before a release is published, GitHub starts its image on amd64 and arm64. It also updates a 0.5.0 to it with `compose.yaml` and goes back, on the same volume, with a mock
+AIOStreams and made-up data.
+
+**Not tested yet:** the published image on a real server with a real AIOStreams (the [Docker smoke test](docs/docker-smoke-test.md) lists what to check); installing the app and the layout on real phones and tablets; an arm64 device at home; real Usenet streams; debrid services other
 than TorBox; other AIOStreams versions; login through OIDC.
 
 ---

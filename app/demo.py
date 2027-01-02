@@ -3,6 +3,7 @@
 The addresses come from the ranges reserved for documentation, and the films are free open-movie or public-domain titles.
 """
 import math
+import random
 import time
 
 VERSION = "demo"
@@ -75,6 +76,80 @@ def days():
     return totals, split
 
 
+def cpu_pct(t):
+    return int(18 + 7 * math.sin(t / 23) + 4 * math.sin(t / 7))
+
+
+def memory_used(t):
+    return int((3.4 + 0.25 * math.sin(t / 61)) * GB)
+
+
+# Figures AIOStreams doesn't report. Only the demo shows them.
+FLOW_EVERY = 6
+FLOWS = 14
+RANGES = {"1h": (60, 60), "6h": (300, 72), "24h": (900, 96)}   # seconds per point, points
+FLOW_TITLES = [
+    ("Big Buck Bunny (2008)", "4K"), ("Sintel (2010)", "1080p"), ("Tears of Steel (2012)", "1080p"), ("Night of the Living Dead (1968)", "1080p"),
+    ("Cosmos Laundromat (2015)", "1080p"), ("Spring (2019)", "4K"), ("The General (1926)", "720p"), ("Nosferatu (1922)", "1080p"),
+]
+
+
+def request_rate(t):
+    """Requests a minute, cache hits a minute and the average time to answer in ms."""
+    wave = 1 + 0.35 * math.sin(t / 9000) + 0.18 * math.sin(t / 1300) + 0.07 * math.sin(t / 190)
+    share = 0.71 + 0.08 * math.sin(t / 5200) + 0.03 * math.sin(t / 410)
+    rate = 84 * wave
+    return round(rate, 1), round(rate * share, 1), int(1180 - 620 * (share - 0.6) + 150 * math.sin(t / 2100) + 60 * math.sin(t / 330))
+
+
+def flow(i, now, hide):
+    """Simulated request number i. The same number always gives the same request."""
+    r = random.Random(i)
+    title, resolution = r.choice(FLOW_TITLES)
+    addon = r.choice(ADDONS)[0]
+    usenet = addon == "newznab"
+    result = r.choices(["cached", "uncached", "failed"], [72, 20, 8])[0]
+    found = r.randint(40, 260)
+    kept = r.randint(8, 30)
+    steps = [
+        ("Request", "Stremio asked for streams", r.randint(4, 15)),
+        ("Addon queries", f"{found} results from {r.randint(2, 4)} addons", r.randint(280, 1400)),
+        ("Deduplicate and filter", f"{kept} of {found} kept", r.randint(12, 60)),
+        ("Usenet check" if usenet else "Debrid check", {"cached": "In the cache", "uncached": "Not in the cache", "failed": "No answer"}[result], r.randint(60, 420) if result != "failed" else 5000),
+        ("Response", "Not sent" if result == "failed" else f"{kept} streams sent", 0 if result == "failed" else r.randint(5, 25)),
+    ]
+    started, at, stages = i * FLOW_EVERY, 0, []
+    elapsed = (now - started) * 1000
+    for k, (name, detail, ms) in enumerate(steps):
+        skipped = result == "failed" and k == 4
+        done = elapsed >= at + ms
+        bad = result == "failed" and k == 3
+        state = "waiting" if not done else "skipped" if skipped else "failed" if bad else "done"
+        stages.append({"name": name, "detail": detail if done else "", "ms": ms if done and not skipped else None, "state": state})
+        at += ms
+    running = elapsed < at
+    return {
+        "key": f"flow-{i}", "t": started * 1000, "title": None if hide else title, "resolution": resolution, "addon": addon, "source": "Usenet" if usenet else "Debrid",
+        "status": "running" if running else result, "total_ms": None if running else at, "stages": stages,
+        "headers": {} if running else {"status": "504 Gateway Timeout" if result == "failed" else "200 OK", "content-type": "application/json; charset=utf-8",
+                                       "cache-control": "no-store" if result == "failed" else "public, max-age=300", "x-request-id": f"demo-{i}"},
+    }
+
+
+def telemetry(now, hide=False):
+    rate, hits, ms = request_rate(now)
+    series = {}
+    for name, (step, points) in RANGES.items():
+        end = int(now) // step * step
+        series[name] = [[t * 1000, *request_rate(t)] for t in range(end - (points - 1) * step, end + 1, step)]
+    newest = int(now) // FLOW_EVERY
+    return {
+        "requests_per_s": round(rate / 60, 2), "cache_hit_pct": round(100 * hits / rate, 1), "latency_ms": ms, "loop_lag_ms": round(2.4 + 1.3 * math.sin(now / 11), 1),
+        "debrid_connections": int(7 + 3 * math.sin(now / 17)), "usenet_connections": int(12 + 6 * math.sin(now / 29)),
+        "series": series, "flows": [flow(i, now, hide) for i in range(newest, newest - FLOWS, -1)],
+    }
+
+
 def read(path):
     now = time.time()
     if path == "/dashboard/streams/live":
@@ -92,9 +167,13 @@ def read(path):
         return {"total": sum(b["bytes"] for b in series), "series": series}
     if path.startswith("/dashboard/analytics/addons"):
         return {"addons": [{"presetId": n, "requests": r, "errors": e, "errorRate": p, "avgLatencyMs": ms} for n, r, e, p, ms in ADDONS]}
+    if path == "/dashboard/analytics/overview":
+        return {"requests24h": 1900 + int(now / 60) % 400}
     if path == "/dashboard/system":
-        return {"cpu": {"cores": 4, "total": int(18 + 7 * math.sin(now / 23)), "loadavg": [round(0.7 + 0.3 * math.sin(now / 41), 2)]},
-                "memory": {"total": 8 * GB, "used": int(3.4 * GB)}, "disk": {"total": 80 * GB, "used": 31 * GB}}
+        recent = [{"ts": int(t * 1000), "cpu": {"total": cpu_pct(t)}, "memory": {"used": memory_used(t)}} for t in (now - 5 * i for i in range(59, -1, -1))]
+        return {"cpu": {"cores": 4, "total": cpu_pct(now), "process": round(cpu_pct(now) * 0.4, 1), "loadavg": [round(0.7 + 0.3 * math.sin(now / 41), 2)]},
+                "memory": {"total": 8 * GB, "used": memory_used(now), "rss": int(0.42 * GB)}, "disk": {"total": 80 * GB, "used": 31 * GB},
+                "process": {"uptimeSec": 4 * 86400 + int(now) % 86400}, "history": recent}
     raise ValueError(path)
 
 

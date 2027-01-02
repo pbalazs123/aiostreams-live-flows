@@ -29,8 +29,8 @@
 ---
 
 <p align="center">
-  <img src="assets/screenshots/dashboard-live.webp" alt="The dashboard running in demo mode: speeds, viewers, the stream path and the charts update every 2 seconds" width="900"/><br/>
-  <i>Demo mode, recorded live. Every viewer, address and file here is simulated</i>
+  <img src="assets/screenshots/dashboard-live.webp" alt="The dashboard running in demo mode: key figures, server load, addon health, the stream path and viewers update every 2 seconds, first in the Night theme and then in Day" width="900"/><br/>
+  <i>Demo mode, recorded live. Every viewer, address and file here is simulated. The request chart, cache hit ratio, event loop lag and connection counts exist only in the demo</i>
 </p>
 
 ## ✨ Features
@@ -41,10 +41,13 @@
 | **Where it comes from** | Streams grouped by source: debrid, Usenet or the addon's host name |
 | **Traffic** | Speed over the last 15 minutes, and data served per day split by source. Page back 30 days at a time, as far as Live Flows has counted |
 | **Addon health** | Requests, errors and response times from the last 24 hours. Failing addons show in the status at the top |
-| **TorBox (optional)** | With your TorBox API key: a panel with TorBox's service status, your plan and torrent counts, a status light on the debrid bubble, and a TorBox tab with your torrents. With a page password the tab also has TorBox's buttons: add, delete, rename, reannounce and download links |
-| **Server usage** | The host's CPU, memory and disk usage, with no agent to install |
+| **Filters and details** | Filter streams by title, source, resolution or state, and click one for its details. |
+| **Log export** | A file for bug reports, without IPs, usernames, titles or host names |
+| **TorBox (optional)** | With your TorBox API key: a TorBox tab with your plan and torrents, and a status light on the debrid bubble. Problems with TorBox's service, your key or your plan show in the status at the top. With a page password the tab also has TorBox's buttons: add, delete, rename, reannounce and download links |
+| **Server usage** | The host's CPU, memory and disk usage, and AIOStreams' own share and uptime, with no agent to install |
+| **Day and night** | Follows your system's theme, or pick one with the button in the header |
 | **Phones and tablets** | A layout for small screens, and it can be installed as an app |
-| **Survives restarts** | The chart, recent events and daily traffic are saved to a Docker volume |
+| **Survives restarts** | The chart and daily traffic are saved to a Docker volume |
 | **History** | Recently finished streams, who watched them and how they ended |
 | **Private by default** | Opens on the local machine only, loads nothing from outside, and has a server-side setting to hide viewers |
 
@@ -52,7 +55,8 @@
 
 ## 🚀 Try It
 
-Demo mode needs no AIOStreams and uses simulated data:
+Demo mode needs no AIOStreams and uses simulated data. It also shows a request pipeline, a cache hit ratio and a request chart, which
+a real install doesn't have because AIOStreams doesn't report them:
 
 ```bash
 docker run --rm -p 127.0.0.1:8300:8300 -e FLOWS_DEMO=1 ghcr.io/pbalazs123/aiostreams-live-flows:latest
@@ -128,7 +132,7 @@ It shows live numbers only, so it has no offline mode.
 | `FLOWS_PASSWORD` | Asks for a password on the page. Any username works |
 | `FLOWS_HOSTS` | Only needed without `FLOWS_PASSWORD`: the host names you open the page on, such as `flows.example.org`, separated by commas. IP addresses and `localhost` always work |
 | `FLOWS_HIDE_VIEWERS` | `1` removes IPs, usernames, countries and filenames on the server, so no browser ever gets them |
-| `TORBOX_API_KEY` | Optional. Your TorBox API key turns on the TorBox panel and tab. Read [TorBox](#torbox) first |
+| `TORBOX_API_KEY` | Optional. Your TorBox API key turns on the TorBox tab and status light. Read [TorBox](#torbox) first |
 | `TORBOX_STATUS_PARTS` | Which parts of [TorBox's status page](https://status.torbox.app) count. Default `API,Database,Public torrents,Private torrents` |
 | `FLOWS_SOURCE_NAMES` | Nicer source names, such as `debrid=TorBox,addon.example.org=My addon`. The keys are `debrid`, `usenet`, `other` or a host name |
 | `FLOWS_DEMO` | `1` shows simulated data, never contacts AIOStreams and saves nothing |
@@ -142,7 +146,7 @@ It shows live numbers only, so it has no offline mode.
 ### The admin login
 
 AIOStreams has no read-only role, so this login **could also stop streams, ban viewers or change settings**. Live Flows
-only logs in and then reads five dashboard feeds, and [the code](app/live_flows.py) refuses any other path. The tests check
+only logs in and then reads six dashboard feeds, and [the code](app/live_flows.py) refuses any other path. The tests check
 this, but you are still trusting this program with an admin login.
 
 - **Use a separate user**, so you can remove it without touching anything else.
@@ -153,14 +157,14 @@ this, but you are still trusting this program with an admin login.
 ### TorBox
 
 Optional, and off unless `TORBOX_API_KEY` is set. Once a minute Live Flows reads TorBox's public status page, which needs no key, and
-with the key your account and your torrent list, for the panel on the main page. The panel gets counts only.
+with the key your account and your torrent list, for the status light and the warnings at the top of the main page. That page gets counts only, no names.
 
 The **TorBox tab** lists your torrents and the queue, with names, files, sizes and state, like torbox.app. It reads them every
 30 seconds while it is open.
 
 - **The buttons need `FLOWS_PASSWORD`.** Add download (magnet or .torrent), delete, rename, reannounce, resume, start or remove from
   the queue, and download links change your TorBox account, so without a page password the tab is read only. Each button acts on
-  one torrent; Live Flows never uses TorBox's "all" option. Deletes and adds show in Recent events.
+  one torrent; Live Flows never uses TorBox's "all" option. Deletes and adds are kept among the events in Export logs, without names.
 - **The key is a full key.** TorBox has no read-only keys. It stays on the server and is never saved or sent to the browser.
   The code only makes the TorBox calls on its two lists (reads and changes), and the tests check this.
 - **Torrent names show on the tab,** and they say what people watch. With `FLOWS_HIDE_VIEWERS=1` there is no tab.
@@ -215,7 +219,10 @@ The page shows your viewers' IP addresses and what they are watching, so treat i
 Tested on AIOStreams 2.37.0 behind its proxy, against one real server with debrid and addon streams, using read-only
 calls on 2 November 2026. The tests cover the login rules, what reaches the browser and the error messages.
 
-The TorBox panel was checked against one real TorBox account's answers on 15 November 2026.
+The TorBox figures were checked against one real TorBox account's answers on 15 November 2026.
+
+The request count, AIOStreams' uptime and its own CPU and memory were written from AIOStreams 2.37.0's source code and haven't been checked against
+a real server yet.
 
 **Not tested yet:** the published image, `compose.yaml` and its volume on a real server; installing the app and the layout on real phones and tablets; arm64; real Usenet streams; debrid services other
 than TorBox; other AIOStreams versions; login through OIDC.

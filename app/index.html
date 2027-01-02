@@ -3,168 +3,330 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<meta name="theme-color" content="#0b0f15">
+<meta name="theme-color" id="themeColor" content="#06080F">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <meta name="apple-mobile-web-app-title" content="Live Flows">
 <link rel="manifest" href="manifest.webmanifest">
 <link rel="apple-touch-icon" href="icons/icon-180.png">
 <title>AIOStreams Live Flows</title>
+<script id="themeBoot">
+// Before the first paint, so the page doesn't flash in the other theme. The switch itself is in the main script (applyTheme).
+(function () {
+  let t = null;
+  try { t = localStorage.getItem("flows-theme"); } catch (e) {}
+  const night = t === "night" || (t !== "day" && matchMedia("(prefers-color-scheme: dark)").matches);
+  document.documentElement.setAttribute("data-theme", night ? "night" : "day");
+  document.getElementById("themeColor").setAttribute("content", night ? "#06080F" : "#F8FAFC");
+})();
+</script>
 <style>
 :root {
   color-scheme: dark;
-  --bg: #0b0f15;
-  --panel: #121820;
-  --raise: #182029;
-  --line: #222b37;
-  --text: #e8edf3;
-  --muted: #9aa6b6;
-  --faint: #7a8698;
-  --down: #3987e5;
-  --up: #d95926;
-  --good: #27b327; --warn: #fab219; --crit: #e0524f;
+  --bg: #06080F; --glow: rgba(0, 229, 255, .06); --head: rgba(6, 8, 15, .78);
+  --panel: #0D1220; --sheen: rgba(255, 255, 255, .025); --raise: #131A2C; --hover: #1A2338;
+  --line: #1E2840; --edge: #2D3A58;
+  --text: #E8EEF8; --muted: #9DABC2; --faint: #8090AB;
+  --accent: #00E5FF; --accent-bg: #0A2A38;
+  --good: #10B981; --warn: #F59E0B; --crit: #F4616D;
+  --in: #9a6ee0; --out: #00a3b8; --track: #1E2840; --tip: #03050A;
+  --c1: #3987e5; --c2: #199e70; --c3: #9a6ee0; --c4: #b8921f; --c5: #d8508c; --rest: #4a5878;
+  --danger-text: #FFB4B4; --danger-edge: #7A2C38; --go-text: #86E5C2; --go-edge: #1D6B50;
   --sans: "Segoe UI", system-ui, -apple-system, Roboto, sans-serif;
   --mono: ui-monospace, "Cascadia Mono", Consolas, Menlo, monospace;
 }
+:root[data-theme="day"] {
+  color-scheme: light;
+  --bg: #F8FAFC; --glow: rgba(14, 116, 144, .05); --head: rgba(248, 250, 252, .82);
+  --panel: #FFFFFF; --sheen: transparent; --raise: #F1F5F9; --hover: #E2E8F0;
+  --line: #E2E8F0; --edge: #CBD5E1;
+  --text: #0F172A; --muted: #475569; --faint: #586880;
+  --accent: #0E7490; --accent-bg: #DDF3F8;
+  --good: #047857; --warn: #B45309; --crit: #B91C1C;
+  --in: #7c4fd6; --out: #0891b2; --track: #E2E8F0; --tip: #FFFFFF;
+  --c1: #2a78d6; --c2: #138a5e; --c3: #7a4fd0; --c4: #a87a00; --c5: #c2347f; --rest: #94A3B8;
+  --danger-text: #B91C1C; --danger-edge: #F0B4B4; --go-text: #047857; --go-edge: #86CFB4;
+}
 * { box-sizing: border-box; }
-html, body { min-height: 100%; }
-html { -webkit-text-size-adjust: 100%; text-size-adjust: 100%; }
-body { margin: 0; background: var(--bg); color: var(--text); font: 15px/1.45 var(--sans); font-variant-numeric: tabular-nums; }
-.page { max-width: 1500px; margin: 0 auto; padding: max(18px, env(safe-area-inset-top)) max(20px, env(safe-area-inset-right)) max(40px, env(safe-area-inset-bottom)) max(20px, env(safe-area-inset-left)); display: grid; gap: 14px; }
+html, body { height: 100%; margin: 0; overflow: hidden; }
+html { -webkit-text-size-adjust: 100%; text-size-adjust: 100%; background: var(--bg); }
+body { background: var(--bg); color: var(--text); font: 14px/1.45 var(--sans); font-variant-numeric: tabular-nums; }
+button, input, select, textarea { font: inherit; color: inherit; }
+/* .btn, .kpi and others set display, which beats the hidden attribute. */
+[hidden] { display: none !important; }
+.sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 
-.hdr { display: flex; flex-wrap: wrap; gap: 8px 16px; align-items: center; }
-h1 { margin: 0; font: 700 23px var(--sans); letter-spacing: .01em; }
-.tag { font: 600 12px var(--sans); letter-spacing: .1em; border: 1px solid var(--warn); color: var(--warn); border-radius: 4px; padding: 2px 8px; }
+/* The page scrolls inside #work, which fills the screen. The header sticks to its top, so what scrolls shows through its blur. */
+#work { height: 100vh; height: 100dvh; overflow: hidden auto; scroll-behavior: smooth; scroll-padding-top: 120px; outline: none;
+  background: radial-gradient(900px 420px at 12% -120px, var(--glow), transparent) no-repeat; }
+#work, .vscroll { scrollbar-width: none; -ms-overflow-style: none; }
+#work::-webkit-scrollbar, .vscroll::-webkit-scrollbar { display: none; }
+.vscroll { overflow-y: auto; }
+#work:focus-visible { box-shadow: inset 0 0 0 2px var(--accent); }
+
+.page { max-width: 1600px; margin: 0 auto; display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px;
+  padding: 12px max(18px, env(safe-area-inset-right)) max(24px, env(safe-area-inset-bottom)) max(18px, env(safe-area-inset-left)); }
+.hdr { position: sticky; top: 0; z-index: 5; background: var(--head); -webkit-backdrop-filter: blur(14px) saturate(1.3); backdrop-filter: blur(14px) saturate(1.3); border-bottom: 1px solid var(--line); }
+/* iOS writes its clock in white over the top of an installed page, so that strip is dark in Day mode too. */
+.hdr::before { content: ""; display: block; height: env(safe-area-inset-top); background: #06080F; }
+.hbar { max-width: 1600px; margin: 0 auto; display: flex; flex-wrap: wrap; gap: 8px 12px; align-items: center;
+  padding: 10px max(18px, env(safe-area-inset-right)) 10px max(18px, env(safe-area-inset-left)); }
+h1 { margin: 0; font: 650 18px/1.2 var(--sans); letter-spacing: -.01em; white-space: nowrap; }
+.tag { display: inline-flex; align-items: center; gap: 6px; font: 650 11px/1 var(--sans); letter-spacing: .06em; border: 1px solid var(--warn); color: var(--warn); border-radius: 20px; padding: 5px 9px; white-space: nowrap; }
 .tag.good { border-color: var(--good); color: var(--good); }
 .tag.crit { border-color: var(--crit); color: var(--crit); }
-.hdr .right { margin-left: auto; display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
-.clock { color: var(--muted); font-size: 14px; margin-right: 6px; }
-.clock b { font: 500 15px var(--mono); color: var(--text); }
-.btn { font: 500 14px var(--sans); color: var(--text); background: var(--raise); border: 1px solid #33404f; border-radius: 5px; padding: 7px 12px; cursor: pointer; }
-.btn:hover { background: #212b37; }
-.btn[aria-pressed="true"] { border-color: var(--down); }
-.btn:focus-visible { outline: 2px solid var(--down); outline-offset: 2px; }
+#fresh::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: currentColor; }
+#fresh.good::before { animation: pulse 1.8s ease-out infinite; }
+@keyframes pulse { 0% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--good) 65%, transparent); } 70%, 100% { box-shadow: 0 0 0 7px transparent; } }
+.meta1 { color: var(--muted); font-size: 12.5px; white-space: nowrap; }
+.meta1 b { font: 500 12.5px var(--mono); color: var(--text); }
+.hbar .right { margin-left: auto; display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.ico { width: 16px; height: 16px; flex: none; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+.btn { display: inline-flex; align-items: center; justify-content: center; gap: 7px; min-height: 34px; font: 500 13px var(--sans); color: var(--text); background: var(--raise); border: 1px solid var(--edge); border-radius: 7px; padding: 6px 11px; cursor: pointer; white-space: nowrap; }
+.btn:hover { background: var(--hover); }
+.btn[aria-pressed="true"] { border-color: var(--accent); background: var(--accent-bg); }
+.btn:disabled { opacity: .5; cursor: default; }
+:is(.btn, .seg button, .tabs button, .dnav button, .chip, .mini, .open, input, select, textarea, summary, a):focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.seg, .tabs { display: inline-flex; border: 1px solid var(--edge); border-radius: 7px; overflow: hidden; background: var(--raise); }
+.seg button, .tabs button { display: inline-flex; align-items: center; justify-content: center; gap: 6px; min-height: 32px; font: 500 13px var(--sans); color: var(--muted); background: none; border: 0; padding: 5px 11px; cursor: pointer; }
+.seg button + button, .tabs button + button { border-left: 1px solid var(--edge); }
+.seg button:hover, .tabs button:hover { background: var(--hover); }
+.seg button[aria-pressed="true"], .tabs button[aria-selected="true"] { color: var(--text); background: var(--accent-bg); box-shadow: inset 0 -2px 0 var(--accent); }
+.seg button:focus-visible, .tabs button:focus-visible { outline-offset: -2px; }
 
-.strip { display: grid; grid-template-columns: minmax(250px, 1.5fr) repeat(4, minmax(120px, 1fr)); gap: 1px; background: var(--line); border: 1px solid var(--line); border-radius: 8px; overflow: hidden; }
-.cell { background: var(--panel); padding: 12px 16px; min-width: 0; }
-.cell small { display: block; color: var(--muted); font-size: 13px; }
-.cell b { font: 500 25px/1.25 var(--mono); }
-.cell b em { font: 400 13px var(--sans); color: var(--muted); margin-left: 4px; }
-.verdict { display: flex; gap: 12px; align-items: center; border-left: 5px solid var(--good); }
-.verdict.warn { border-left-color: var(--warn); }
-.verdict.crit { border-left-color: var(--crit); }
-.verdict .sym { font: 600 25px/1 var(--mono); color: var(--good); }
-.verdict.warn .sym { color: var(--warn); }
-.verdict.crit .sym { color: var(--crit); }
-.verdict strong { display: block; font-size: 17px; line-height: 1.25; }
-.verdict span.sub { color: var(--muted); font-size: 13px; }
-
-.p { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 14px 16px; min-width: 0; display: flex; flex-direction: column; gap: 12px; }
+.p, .strip, .verdict { background: linear-gradient(180deg, var(--sheen), transparent 120px), var(--panel); border: 1px solid var(--line); border-radius: 10px; }
+.p { padding: 14px 16px; min-width: 0; display: flex; flex-direction: column; gap: 12px; }
 .p[hidden] { display: none; }
-.ph { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline; gap: 2px 14px; }
-h2 { margin: 0; font: 600 13px var(--sans); letter-spacing: .12em; text-transform: uppercase; color: var(--muted); }
-.ph span { color: var(--faint); font-size: 13px; }
+.ph { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 6px 14px; }
+h2 { margin: 0; font: 600 14px/1.3 var(--sans); color: var(--text); }
+.ph > span { color: var(--faint); font-size: 12.5px; }
 
-.server { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 12px 16px; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 24px; align-items: center; }
-.server[hidden] { display: none; }
+.verdict { display: flex; gap: 12px; align-items: center; padding: 10px 16px; }
+.verdict .sym { display: grid; place-items: center; width: 30px; height: 30px; flex: none; border-radius: 50%; border: 1px solid var(--good); font: 600 15px/1 var(--mono); color: var(--good); }
+.verdict.warn .sym { color: var(--warn); border-color: var(--warn); }
+.verdict.crit .sym { color: var(--crit); border-color: var(--crit); }
+.verdict.crit { border-color: var(--crit); }
+.verdict strong { display: block; font-size: 15px; line-height: 1.3; font-weight: 600; }
+.verdict .sub { color: var(--muted); font-size: 13px; overflow-wrap: anywhere; }
 
-.paths { display: grid; gap: 10px; }
+/* Cells draw their own hairline on two sides and the strip clips the outer ones, so a part-filled row leaves no grey block. */
+.strip { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)) minmax(0, 1.7fr); overflow: hidden; }
+.strip:has(#kCache:not([hidden])) { grid-template-columns: repeat(6, minmax(0, 1fr)) minmax(0, 1.7fr); }
+.cell { padding: 11px 14px; min-width: 0; margin: 0 -1px -1px 0; border-right: 1px solid var(--line); border-bottom: 1px solid var(--line); }
+.cell small { display: block; color: var(--muted); font-size: 12.5px; }
+.cell b { display: block; font: 500 24px/1.3 var(--mono); letter-spacing: -.02em; white-space: nowrap; }
+.cell b em { font: 400 12.5px var(--sans); letter-spacing: 0; color: var(--muted); margin-left: 4px; }
+.cell .note { color: var(--muted); font-size: 12.5px; }
+.cell .bar { margin-top: 5px; }
+
+.two { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 12px; }
+
+.meter { display: grid; grid-template-columns: minmax(0, 1fr) 120px; gap: 4px 16px; align-items: center; }
+.meter > div:first-child { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 0 10px; font-size: 13px; color: var(--muted); }
+.meter b { font: 500 13px var(--mono); color: var(--text); }
+.meter .bar { grid-column: 1; margin: 0; }
+.meter .spark { grid-area: 1 / 2 / 3 / 3; width: 100%; height: 34px; display: block; overflow: visible; }
+.meter .spark path { fill: none; stroke: var(--out); stroke-width: 1.5; vector-effect: non-scaling-stroke; }
+.meter .spark path.fill { fill: var(--out); opacity: .14; stroke: none; }
+#server { display: grid; gap: 12px; }
+.facts { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px 16px; border-top: 1px solid var(--line); padding-top: 12px; margin: 0; }
+.facts dt { color: var(--muted); font-size: 12.5px; }
+.facts dd { margin: 2px 0 0; font: 500 14px var(--mono); }
+
+.tools { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.tools input, .tools select { height: 34px; background: var(--raise); border: 1px solid var(--edge); border-radius: 7px; padding: 0 10px; font-size: 13px; min-width: 0; }
+.tools input { flex: 1 1 220px; }
+.tools select { max-width: 220px; text-overflow: ellipsis; }
+.tools input:disabled, .tools select:disabled { opacity: .5; }
+.ph select { height: 30px; background: var(--raise); border: 1px solid var(--edge); border-radius: 7px; padding: 0 8px; font-size: 13px; }
+
+.paths { display: grid; gap: 8px; }
 .flow { display: grid; grid-template-columns: minmax(130px, 1.2fr) minmax(70px, .8fr) minmax(112px, 1fr) minmax(90px, .9fr) minmax(112px, 1fr); align-items: center; }
-.node { position: relative; background: var(--raise); border: 1px solid #2b3644; border-radius: 6px; padding: 9px 10px; text-align: center; min-width: 0; min-height: 56px; display: flex; flex-direction: column; align-items: center; justify-content: center; align-self: stretch; }
-.led { position: absolute; top: 7px; right: 7px; width: 9px; height: 9px; border-radius: 50%; background: var(--faint); }
-.led.on { background: var(--good); box-shadow: 0 0 6px var(--good); }
-.led.off { background: var(--crit); box-shadow: 0 0 6px var(--crit); }
-.led.warn { background: var(--warn); box-shadow: 0 0 6px var(--warn); }
-.node strong { display: block; font-size: 14px; line-height: 1.25; overflow-wrap: anywhere; }
+.node { position: relative; background: var(--raise); border: 1px solid var(--edge); border-radius: 8px; padding: 7px 18px; text-align: center; min-width: 0; min-height: 48px; display: flex; flex-direction: column; align-items: center; justify-content: center; align-self: stretch; }
+.led { position: absolute; top: 7px; right: 7px; width: 8px; height: 8px; border-radius: 50%; background: var(--faint); }
+.led.on { background: var(--good); } .led.off { background: var(--crit); } .led.warn { background: var(--warn); }
+.node strong { display: block; font-size: 13.5px; font-weight: 600; line-height: 1.25; overflow-wrap: anywhere; }
 .node span { display: block; color: var(--muted); font-size: 12px; line-height: 1.3; }
 .link { display: flex; flex-direction: column; align-items: center; padding: 0 5px; min-width: 0; }
-.link b { font: 500 16px var(--mono); white-space: nowrap; }
-.link span { color: var(--muted); font-size: 11px; white-space: nowrap; }
-.pipe { width: 100%; height: 6px; margin: 3px 0; }
+.link b { font: 500 15px var(--mono); white-space: nowrap; }
+.link span { color: var(--muted); font-size: 11.5px; white-space: nowrap; }
+.pipe { width: 100%; height: 6px; margin: 2px 0; }
 .pipe svg { display: block; width: 100%; height: 6px; overflow: visible; }
-.pipe line { stroke: var(--down); stroke-width: 2; stroke-dasharray: 6 5; animation: run 1s linear infinite; }
-.pipe.out line { stroke: var(--up); }
+.pipe line { stroke: var(--in); stroke-width: 2; stroke-dasharray: 6 5; animation: run 1s linear infinite; }
+.pipe.out line { stroke: var(--accent); }
 .pipe.quiet line { animation: none; opacity: .35; }
 @keyframes run { to { stroke-dashoffset: -11; } }
-@media (prefers-reduced-motion: reduce) { .pipe line { animation: none; } }
+
+/* The demo's request pipeline: one row per request, five stages side by side. */
+#flows { max-height: 430px; border-top: 1px solid var(--line); }
+.req { display: grid; grid-template-columns: minmax(180px, 1.1fr) minmax(0, 3.2fr) 178px; gap: 8px 16px; align-items: center; padding: 9px 4px; border-bottom: 1px solid var(--line); cursor: pointer; }
+.req:hover, tr[data-open]:hover { background: color-mix(in srgb, var(--raise) 70%, transparent); }
+.req .sub { display: block; color: var(--muted); font-size: 12.5px; }
+.req .end { display: flex; gap: 10px; justify-content: flex-end; align-items: center; font: 500 13px var(--mono); white-space: nowrap; }
+.stages { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 4px; }
+.stages li { min-width: 0; font-size: 12px; color: var(--muted); }
+.stages li::before { content: ""; display: block; height: 4px; border-radius: 2px; margin-bottom: 4px; background: var(--track); }
+.stages li.done::before { background: var(--good); }
+.stages li.failed::before { background: var(--crit); }
+.stages li.now::before { background: var(--accent); animation: blink 1s ease-in-out infinite alternate; }
+@keyframes blink { to { opacity: .35; } }
+.stages span { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.stages b { font: 500 12px var(--mono); color: var(--text); }
 
 .tablewrap { overflow-x: auto; }
-table { border-collapse: collapse; width: 100%; font-size: 14px; }
-th { text-align: left; font: 500 13px var(--sans); color: var(--muted); padding: 0 12px 8px 0; white-space: nowrap; }
-td { padding: 10px 12px 10px 0; border-top: 1px solid var(--line); vertical-align: middle; }
+table { border-collapse: collapse; width: 100%; font-size: 13.5px; }
+th { text-align: left; font: 500 12.5px var(--sans); color: var(--muted); padding: 0 12px 7px 0; white-space: nowrap; }
+td { padding: 8px 12px 8px 0; border-top: 1px solid var(--line); vertical-align: middle; }
 td:last-child, th:last-child { padding-right: 0; }
 td .sub { display: block; color: var(--muted); font-size: 12.5px; }
 td.num, th.num { text-align: right; font-family: var(--mono); white-space: nowrap; }
 th.num { font-family: var(--sans); }
-.pos { min-width: 120px; }
-.bar { height: 6px; border-radius: 3px; background: #27313d; overflow: hidden; margin-top: 4px; }
-.bar i { display: block; height: 100%; background: var(--down); border-radius: 3px; }
+tr[data-open] { cursor: pointer; }
+.open { display: inline; max-width: 100%; text-align: left; background: none; border: 0; padding: 0; margin: 0; font-weight: 500; cursor: pointer; border-radius: 3px; overflow-wrap: anywhere; }
+.open:hover { color: var(--accent); text-decoration: underline; text-underline-offset: 3px; }
+.pos { min-width: 110px; }
+.lat .bar { width: 76px; margin: 4px 0 0 auto; }
+.bar { height: 5px; border-radius: 3px; background: var(--track); overflow: hidden; margin-top: 4px; }
+.bar i { display: block; height: 100%; background: var(--out); border-radius: 3px; }
 .bar.warn i { background: var(--warn); }
 .bar.crit i { background: var(--crit); }
-.pill { display: inline-flex; gap: 6px; align-items: center; font-size: 13px; font-weight: 500; white-space: nowrap; border: 1px solid var(--good); border-radius: 12px; padding: 1px 9px; }
+.pill { display: inline-flex; gap: 6px; align-items: center; font: 500 12.5px var(--sans); color: var(--text); white-space: nowrap; border: 1px solid var(--good); border-radius: 12px; padding: 1px 9px; }
 .pill i { font-style: normal; font-family: var(--mono); color: var(--good); }
 .pill.warn { border-color: var(--warn); } .pill.warn i { color: var(--warn); }
 .pill.crit { border-color: var(--crit); } .pill.crit i { color: var(--crit); }
-.empty { color: var(--muted); padding: 10px 0 2px; }
+.pill.run { border-color: var(--accent); } .pill.run i { color: var(--accent); }
+.empty { color: var(--muted); padding: 6px 0 2px; }
 .fname { overflow-wrap: anywhere; max-width: 54ch; }
 .who { display: grid; grid-template-columns: 20px auto; column-gap: 9px; align-items: center; justify-content: start; }
 .who.noflag { grid-template-columns: minmax(0, 1fr); }
 .who .flag img { display: block; border-radius: 2px; }
-.who .ip { font-family: var(--mono); font-size: 13.5px; white-space: nowrap; }
+.who .ip { font-family: var(--mono); font-size: 13px; white-space: nowrap; }
 
-.lower { display: grid; grid-template-columns: minmax(0, 1.4fr) minmax(320px, 1fr); gap: 14px; }
-.split { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 14px; }
-.tbx { display: grid; grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); gap: 12px 18px; align-items: start; }
-.tbx div span { display: block; color: var(--muted); font-size: 13px; }
-.tbx div b { display: block; font: 500 15px var(--mono); margin-top: 3px; overflow-wrap: anywhere; }
-.tbx div b.warn { color: var(--warn); } .tbx div b.crit { color: var(--crit); }
-.tbx .wide { grid-column: span 2; }
-.tbnote { color: var(--muted); font-size: 13px; margin: 10px 0 0; }
-#chart, #daily { position: relative; }
-#chart svg, #daily svg { display: block; width: 100%; touch-action: pan-y; }
-#chart text, #daily text { font: 12px var(--sans); fill: var(--faint); }
-#chart text.end { fill: var(--text); font: 500 12px var(--mono); }
-.legend { display: flex; flex-wrap: wrap; gap: 4px 16px; color: var(--muted); font-size: 13px; }
+.plot { position: relative; }
+.plot svg { display: block; width: 100%; touch-action: pan-y; }
+.plot text { font: 12px var(--sans); fill: var(--faint); }
+.plot text.end { fill: var(--text); font: 500 12px var(--mono); }
+.legend { display: flex; flex-wrap: wrap; gap: 4px 16px; color: var(--muted); font-size: 12.5px; }
 .legend i { display: inline-block; width: 10px; height: 10px; border-radius: 2px; vertical-align: -1px; margin-right: 6px; }
 .dnav { display: inline-flex; align-items: center; gap: 8px; }
-.dnav button { font: 500 15px/1.3 var(--sans); color: var(--text); background: var(--raise); border: 1px solid #33404f; border-radius: 5px; padding: 1px 10px; cursor: pointer; }
+.dnav button { min-width: 30px; min-height: 28px; font: 500 15px/1.2 var(--sans); color: var(--text); background: var(--raise); border: 1px solid var(--edge); border-radius: 6px; cursor: pointer; }
 .dnav button:disabled { opacity: .45; cursor: default; }
-.dnav button:focus-visible { outline: 2px solid var(--down); outline-offset: 1px; }
-.sbar { display: flex; height: 6px; border-radius: 3px; overflow: hidden; margin: 6px 0; background: var(--line); }
+.sbar { display: flex; gap: 2px; height: 5px; border-radius: 3px; overflow: hidden; margin: 5px 0; }
 .sbar:empty { display: none; }
 .sbar i { display: block; height: 100%; }
-.slist { list-style: none; margin: 0; padding: 0; display: grid; gap: 1px; font-size: 13px; color: var(--muted); }
+.slist { list-style: none; margin: 0; padding: 0; display: flex; flex-wrap: wrap; gap: 1px 14px; font-size: 12.5px; color: var(--muted); }
 .slist li { display: flex; align-items: center; gap: 6px; min-width: 0; }
 .slist li span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .slist li i { width: 8px; height: 8px; border-radius: 2px; flex: none; }
-.slist li b { margin-left: auto; font: 500 13px var(--mono); color: var(--text); white-space: nowrap; }
-.tip { position: absolute; top: 8px; pointer-events: none; background: #05080c; border: 1px solid #33404f; border-radius: 5px; padding: 6px 9px; font-size: 13px; white-space: nowrap; display: none; }
+.slist li b { font: 500 12.5px var(--mono); letter-spacing: 0; color: var(--text); white-space: nowrap; }
+.tip { position: absolute; top: 8px; pointer-events: none; background: var(--tip); border: 1px solid var(--edge); border-radius: 7px; padding: 6px 9px; font-size: 12.5px; white-space: nowrap; display: none; }
 .tip div { display: flex; justify-content: space-between; gap: 14px; }
-.tip b { font: 500 13px var(--mono); }
-.meter div:first-child { display: flex; justify-content: space-between; gap: 10px; font-size: 13px; color: var(--muted); }
-.meter b { font: 400 13px var(--mono); color: var(--text); }
-.events { list-style: none; margin: 0; padding: 0; display: grid; gap: 7px; font-size: 13.5px; max-height: 260px; overflow-y: auto; }
-.events li { display: grid; grid-template-columns: 62px 16px 1fr; gap: 4px; }
-.events time { font: 400 13px var(--mono); color: var(--muted); }
-.events i { font: 500 13px var(--mono); font-style: normal; color: var(--muted); }
-.events .warn i { color: var(--warn); } .events .crit i { color: var(--crit); } .events .good i { color: var(--good); }
-.notes { color: var(--muted); font-size: 14px; display: grid; gap: 6px; }
+.tip b { font: 500 12.5px var(--mono); }
+.tip i { display: inline-block; width: 8px; height: 8px; border-radius: 2px; margin-right: 6px; }
+.notes { color: var(--muted); font-size: 13px; display: grid; gap: 6px; }
 .notes p { margin: 0; max-width: 95ch; }
-.notes strong { color: var(--text); font-weight: 500; }
 .credit { font-size: 12.5px; color: var(--faint); }
 .credit a { color: inherit; }
 
-/* Tablet: streams and finished rows become cards, because the full tables need about 1000 px. */
-@media (max-width: 1080px) {
-  .lower, .split { grid-template-columns: minmax(0, 1fr); }
-  .strip { grid-template-columns: repeat(4, minmax(0, 1fr)); }
-  .verdict { grid-column: 1 / -1; }
+/* Details of one row, from the right edge. */
+#drawer { margin: 0 0 0 auto; width: min(480px, 100vw); max-width: none; height: 100vh; height: 100dvh; max-height: none; color: var(--text); background: color-mix(in srgb, var(--panel) 90%, transparent);
+  -webkit-backdrop-filter: blur(18px); backdrop-filter: blur(18px); border: 0; border-left: 1px solid var(--edge); overscroll-behavior: contain;
+  padding: max(16px, env(safe-area-inset-top)) max(18px, env(safe-area-inset-right)) max(18px, env(safe-area-inset-bottom)) max(18px, env(safe-area-inset-left)); }
+#drawer::backdrop { background: rgba(3, 5, 10, .5); }
+#drawer[open] { animation: slide .18s ease-out; }
+@keyframes slide { from { transform: translateX(28px); opacity: 0; } }
+.dhead { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin-bottom: 12px; }
+#dBody { display: grid; gap: 14px; }
+#dBody h3 { margin: 0; font: 600 13px var(--sans); }
+.dtitle { font-size: 16px; font-weight: 600; line-height: 1.35; overflow-wrap: anywhere; }
+.ended { color: var(--warn); margin: 0; }
+.kv { display: grid; grid-template-columns: minmax(96px, auto) minmax(0, 1fr); gap: 6px 16px; margin: 0; font-size: 13.5px; }
+.kv dt { color: var(--muted); }
+.kv dd { margin: 0; overflow-wrap: anywhere; }
+.kv.raw { font: 12.5px/1.5 var(--mono); }
+.falls { list-style: none; margin: 0; padding: 0; display: grid; gap: 10px; font-size: 13px; }
+.falls div { display: flex; justify-content: space-between; gap: 12px; }
+.falls .sub { color: var(--muted); font-size: 12.5px; }
+.falls b { font: 500 13px var(--mono); }
+.falls .track { display: block; height: 5px; border-radius: 3px; background: var(--track); margin: 4px 0; position: relative; }
+.falls .track i { position: absolute; top: 0; height: 100%; min-width: 3px; border-radius: 3px; background: var(--good); }
+.falls .failed .track i { background: var(--crit); }
+#dBody summary { cursor: pointer; color: var(--muted); font-size: 13px; }
+#dBody pre { margin: 8px 0 0; padding: 10px; background: var(--raise); border: 1px solid var(--line); border-radius: 8px; font: 12px/1.5 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; }
+
+/* Live | TorBox switch, only when the server has a TorBox key. The live data keeps updating underneath. */
+body.tb .page > :not(#tbView), body.tb .liveonly { display: none !important; }
+body:not(.tb) #tbView { display: none; }
+#tbView { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; }
+.tb-strip { grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)) !important; }
+.tb-strip b.tb-date { font-size: 16px; line-height: 1.95; }
+.tb-strip .cell:has(.tb-date) { grid-column: span 2; }
+.tb-tools { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.tb-tools input { flex: 1 1 240px; width: auto; }
+.tb-tools input, .tb-tools select, .tb-addform select, .tb-addform textarea, .tb-addform input[type=text] { font: 14px var(--sans); color: var(--text); background: var(--raise); border: 1px solid var(--edge); border-radius: 7px; padding: 8px 10px; min-width: 0; }
+/* Search, sort and the buttons beside them share one height. */
+.tb-tools > input, .tb-tools > select, .tb-tools > .btn { height: 38px; }
+.tb-err { color: var(--crit); font-size: 13.5px; }
+.tb-msg { color: var(--good); font-size: 13.5px; }
+.tb-err:empty, .tb-msg:empty { display: none; }
+.tb-note { color: var(--muted); font-size: 13.5px; margin: 0; }
+.chip { font: 500 13px var(--sans); color: var(--text); background: var(--raise); border: 1px solid var(--edge); border-radius: 16px; padding: 5px 11px; cursor: pointer; }
+.chip[aria-pressed="true"] { border-color: var(--accent); background: var(--accent-bg); }
+.chip .n { color: var(--muted); margin-left: 4px; font-family: var(--mono); }
+.tb-list { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; }
+.tor { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px; display: grid; gap: 6px; min-width: 0; }
+.tor .name { font-weight: 600; font-size: 14.5px; overflow-wrap: anywhere; }
+.tor .line { display: flex; flex-wrap: wrap; gap: 4px 6px; align-items: center; }
+.tor .playing { font: 600 11px var(--sans); letter-spacing: .06em; color: var(--accent); border: 1px solid var(--accent); border-radius: 10px; padding: 0 7px; }
+.tor details summary { color: var(--muted); font-size: 13px; cursor: pointer; }
+.tor .files { list-style: none; margin: 6px 0 0; padding: 0; display: grid; gap: 4px; }
+.tor .files li { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; gap: 10px; align-items: center; font-size: 13px; }
+.tor .files li span { overflow-wrap: anywhere; }
+.tor .files li .sz { font-family: var(--mono); color: var(--muted); white-space: nowrap; }
+.tor a.dl { color: var(--accent); font-size: 13px; }
+.mini { font: 500 12.5px var(--sans); color: var(--text); background: var(--raise); border: 1px solid var(--edge); border-radius: 6px; padding: 4px 9px; cursor: pointer; }
+.mini:hover { background: var(--hover); }
+.mini.danger { border-color: var(--danger-edge); color: var(--danger-text); }
+.mini.go { border-color: var(--go-edge); color: var(--go-text); }
+.mini:disabled { opacity: .55; cursor: default; }
+/* State tags; white text on each passes 4.5:1 in both themes. */
+.tbt { display: inline-block; font: 600 12px var(--sans); color: #fff; border-radius: 4px; padding: 2px 7px; white-space: nowrap; }
+.tbt.kind { background: #5b6472; } .tbt.priv { background: #6550c8; } .tbt.cache { background: #2f6fca; }
+.tbt.ready { background: #11795a; } .tbt.run { background: #285f9e; } .tbt.warn { background: #9a5b00; }
+.tbt.crit { background: #b42d2d; } .tbt.mute { background: #4a525e; } .tbt.inact { background: #b83a3a; }
+.tor .meta { display: flex; flex-wrap: wrap; gap: 4px 14px; color: var(--muted); font-size: 13px; }
+.tor .meta b { color: var(--text); font-weight: 600; }
+.tor .tmsg { color: var(--muted); font-size: 12.5px; overflow-wrap: anywhere; }
+.tor .acts { display: flex; flex-wrap: wrap; gap: 6px; margin: 8px 0 4px; }
+.tb-addform { display: grid; gap: 10px; }
+.tb-addform label { display: grid; gap: 5px; font-size: 13px; color: var(--muted); }
+.tb-addform textarea { width: 100%; resize: vertical; font-family: var(--mono); font-size: 12.5px; }
+.tb-addform .tb-opts { display: flex; flex-wrap: wrap; gap: 10px 22px; align-items: end; }
+.tb-addform label.chk { display: flex; gap: 7px; align-items: center; color: var(--text); }
+.tb-addform .muted { color: var(--muted); }
+.tb-add, .tb-add:hover { margin-left: auto; background: #11795a; border-color: #11795a; color: #fff; }
+.tb-foot { color: var(--muted); font-size: 13px; }
+
+/* Below this the header's buttons keep only their icons. Their names stay as tooltips and for screen readers. */
+@media (max-width: 1420px) {
+  .hbar .lbl { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
 }
+@media (max-width: 1180px) {
+  .strip:not(.tb-strip) { grid-template-columns: repeat(5, minmax(0, 1fr)); }
+  .strip:has(#kCache:not([hidden])) { grid-template-columns: repeat(6, minmax(0, 1fr)); }
+  #kTraffic { grid-column: 1 / -1; }
+  .cell b { font-size: 21px; }
+}
+/* Tablet: streams and finished rows become cards, because the full tables need about 1000 px. */
 @media (max-width: 1000px) {
+  .two { grid-template-columns: minmax(0, 1fr); }
+  .req { grid-template-columns: minmax(0, 1fr) auto; }
+  .req .stages { grid-area: 2 / 1 / 3 / 3; }
   table.cards { display: block; }
   table.cards thead { display: none; }
-  table.cards tbody { display: grid; gap: 10px; }
-  table.cards tr { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; gap: 6px 14px; align-items: center; background: var(--raise); border-radius: 6px; padding: 10px 12px; }
+  table.cards tbody { display: grid; gap: 8px; }
+  table.cards tr { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; gap: 6px 14px; align-items: center; background: var(--raise); border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; }
+  table.cards tr[data-open]:hover { background: var(--hover); }
   table.cards td, table.cards td.num { display: block; border: 0; padding: 0; text-align: left !important; min-width: 0; }
   .fname { max-width: none; }
   .pos { min-width: 0; }
@@ -188,27 +350,36 @@ th.num { font-family: var(--sans); }
 /* Phone: the chains stack and run downwards, so the stripes do too. Pseudo-elements, because SVG line ends can't be moved from CSS. */
 @media (max-width: 640px) {
   .page { padding-left: max(12px, env(safe-area-inset-left)); padding-right: max(12px, env(safe-area-inset-right)); gap: 10px; }
-  .strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .cell { padding: 10px 12px; }
-  .hdr .right { margin-left: 0; width: 100%; justify-content: space-between; }
-  .upd { display: none; }
-  .server { grid-template-columns: minmax(0, 1fr); gap: 10px; }
-  .meter div:first-child { flex-wrap: wrap; gap: 0 10px; }
+  .hbar { padding-left: max(12px, env(safe-area-inset-left)); padding-right: max(12px, env(safe-area-inset-right)); }
+  .hbar .right { margin-left: 0; width: 100%; }
+  .hbar .clock, .hbar #uptime { display: none; }
+  .hbar .btn, .seg button, .tabs button { min-height: 38px; min-width: 42px; }
+  .hbar .btn:first-of-type { margin-left: auto; }
+  h1 { font-size: 16px; }
+  .strip:not(.tb-strip), .strip:has(#kCache:not([hidden])) { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .strip:has(#kCache[hidden]) #kErr { grid-column: 1 / -1; }
   .p { padding: 12px; }
+  .tools input, .tools select, .tb-tools input, .tb-tools select, .tb-addform :is(select, textarea, input) { font-size: 16px; }
+  .tools input { flex-basis: 100%; height: 40px; }
+  .tools select { flex: 1 1 40%; max-width: none; height: 40px; }
+  .tools .btn { flex: 1 1 40%; min-height: 40px; }
+  .facts { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .meter { grid-template-columns: minmax(0, 1fr) 84px; }
+  .stages span { display: none; }
   .flow { grid-template-columns: minmax(0, 1fr); gap: 2px; }
-  .node { min-height: 38px; padding: 5px 8px; align-self: auto; }
+  .node { min-height: 38px; padding: 5px 18px; align-self: auto; }
   .link { flex-direction: row; justify-content: center; align-items: center; gap: 8px; padding: 2px 0; min-height: 34px; }
   .pipe { display: block; position: relative; order: -1; flex: none; width: 4px; height: 30px; margin: 0; }
   .pipe svg { display: none; }
-  .pipe::before { content: ""; position: absolute; inset: 0; border-radius: 2px; background: repeating-linear-gradient(to bottom, var(--down) 0 6px, transparent 6px 11px); background-size: 100% 11px; animation: runv 1s linear infinite; }
-  .pipe.out::before { background-image: repeating-linear-gradient(to bottom, var(--up) 0 6px, transparent 6px 11px); }
+  .pipe::before { content: ""; position: absolute; inset: 0; border-radius: 2px; background: repeating-linear-gradient(to bottom, var(--in) 0 6px, transparent 6px 11px); background-size: 100% 11px; animation: runv 1s linear infinite; }
+  .pipe.out::before { background-image: repeating-linear-gradient(to bottom, var(--accent) 0 6px, transparent 6px 11px); }
   .pipe.quiet::before { animation: none; opacity: .35; }
   .who { grid-template-columns: 20px minmax(0, 1fr); }
   .who .ip { white-space: normal; overflow-wrap: anywhere; }
   table.cards-phone { display: block; }
   table.cards-phone thead { display: none; }
-  table.cards-phone tbody { display: grid; gap: 10px; }
-  table.cards-phone tr { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px 10px; align-items: center; background: var(--raise); border-radius: 6px; padding: 10px 12px; }
+  table.cards-phone tbody { display: grid; gap: 8px; }
+  table.cards-phone tr { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px 10px; align-items: center; background: var(--raise); border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; }
   table.cards-phone td, table.cards-phone td.num { display: block; border: 0; padding: 0; text-align: left; }
   #addons td:nth-child(1) { grid-area: 1 / 1 / 2 / 3; overflow-wrap: anywhere; }
   #addons td:nth-child(5) { grid-area: 1 / 3; justify-self: end; }
@@ -219,88 +390,37 @@ th.num { font-family: var(--sans); }
   #addons td:nth-child(3)::after { content: " err"; color: var(--muted); font-family: var(--sans); }
 }
 @keyframes runv { to { background-position: 0 11px; } }
-@media (max-width: 640px) and (prefers-reduced-motion: reduce) { .pipe::before { animation: none; } }
-@media (max-width: 480px) {
-  .events li { grid-template-columns: 48px 14px minmax(0, 1fr); }
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation: none !important; }
+  #work { scroll-behavior: auto; }
 }
-.events span { overflow-wrap: anywhere; }
-
-/* Live | TorBox switch, only when the server has a TorBox key. The live data keeps updating underneath. */
-.tabs { display: inline-flex; border: 1px solid #33404f; border-radius: 6px; overflow: hidden; }
-.tabs[hidden] { display: none; }
-.tabs button { font: 600 13px var(--sans); letter-spacing: .04em; color: var(--muted); background: var(--raise); border: 0; padding: 6px 14px; cursor: pointer; }
-.tabs button[aria-selected="true"] { color: var(--text); background: #23344a; box-shadow: inset 0 -2px 0 var(--down); }
-.tabs button:focus-visible { outline: 2px solid var(--down); outline-offset: -2px; }
-body.tb .page > :not(.hdr):not(#tbView) { display: none !important; }
-body:not(.tb) #tbView { display: none; }
-body.tb .hdr .right .clock { display: none; }
-#tbView { display: grid; gap: 14px; }
-#tbView [hidden] { display: none !important; }
-.tb-strip { grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)) !important; }
-.tb-strip b.tb-date { font-size: 17px; line-height: 1.8; white-space: nowrap; }
-.tb-strip .cell:has(.tb-date) { grid-column: span 2; }
-.tb-tools input { font: 15px var(--sans); color: var(--text); background: var(--raise); border: 1px solid #33404f; border-radius: 6px; padding: 9px 11px; }
-.tb-tools input:focus-visible, .tb-tools select:focus-visible, .chip:focus-visible, .mini:focus-visible { outline: 2px solid var(--down); outline-offset: 1px; }
-.tb-err { color: var(--crit); font-size: 13.5px; }
-.tb-msg { color: var(--good); font-size: 13.5px; }
-.tb-err:empty, .tb-msg:empty { display: none; }
-.tb-note { color: var(--muted); font-size: 13.5px; margin: 0; }
-.tb-tools { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
-.tb-tools input { flex: 1 1 240px; width: auto; }
-/* Search, sort and the buttons beside them share one height. */
-.tb-tools > input, .tb-tools > select, .tb-tools > .btn { height: 38px; box-sizing: border-box; }
-.tb-tools > .btn { display: inline-flex; align-items: center; white-space: nowrap; }
-.chip { font: 500 13px var(--sans); color: var(--text); background: var(--raise); border: 1px solid #33404f; border-radius: 16px; padding: 5px 11px; cursor: pointer; }
-.chip[aria-pressed="true"] { border-color: var(--down); background: #1b2a3c; }
-.chip .n { color: var(--muted); margin-left: 4px; font-family: var(--mono); }
-.tb-list { display: grid; gap: 10px; }
-.tor { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 12px 14px; display: grid; gap: 6px; min-width: 0; }
-.tor .name { font-weight: 600; font-size: 14.5px; overflow-wrap: anywhere; }
-.tor .line { display: flex; flex-wrap: wrap; gap: 4px 6px; align-items: center; }
-.tor .playing { font: 600 11px var(--sans); letter-spacing: .06em; color: var(--up); border: 1px solid var(--up); border-radius: 10px; padding: 0 7px; }
-.tor details summary { color: var(--muted); font-size: 13px; cursor: pointer; }
-.tor .files { list-style: none; margin: 6px 0 0; padding: 0; display: grid; gap: 4px; }
-.tor .files li { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; gap: 10px; align-items: center; font-size: 13px; }
-.tor .files li span { overflow-wrap: anywhere; }
-.tor .files li .sz { font-family: var(--mono); color: var(--muted); white-space: nowrap; }
-.tor a.dl { color: var(--down); font-size: 13px; }
-.mini { font: 500 12.5px var(--sans); color: var(--text); background: #1f2833; border: 1px solid #33404f; border-radius: 5px; padding: 4px 9px; cursor: pointer; }
-.mini.danger { border-color: #7a2c2c; color: #ffb4b4; }
-.mini.go { border-color: #1d6b50; color: #9fe3c6; }
-.mini:disabled { opacity: .55; cursor: default; }
-/* State tags; white text on each passes 4.5:1. */
-.tbt { display: inline-block; font: 600 12px var(--sans); color: #fff; border-radius: 4px; padding: 2px 7px; white-space: nowrap; }
-.tbt.kind { background: #5b6472; } .tbt.priv { background: #6550c8; } .tbt.cache { background: #2f6fca; }
-.tbt.ready { background: #11795a; } .tbt.run { background: #285f9e; } .tbt.warn { background: #9a5b00; }
-.tbt.crit { background: #b42d2d; } .tbt.mute { background: #4a525e; } .tbt.inact { background: #b83a3a; }
-.tor .meta { display: flex; flex-wrap: wrap; gap: 4px 14px; color: var(--muted); font-size: 13px; }
-.tor .meta b { color: var(--text); font-weight: 600; }
-.tor .tmsg { color: var(--muted); font-size: 12.5px; overflow-wrap: anywhere; }
-.tor .acts { display: flex; flex-wrap: wrap; gap: 6px; margin: 8px 0 4px; }
-.tb-tools select, .tb-addform select, .tb-addform textarea, .tb-addform input[type=text] { font: 14px var(--sans); color: var(--text); background: var(--raise); border: 1px solid #33404f; border-radius: 6px; padding: 8px 10px; }
-.tb-addform { display: grid; gap: 10px; }
-.tb-addform label { display: grid; gap: 5px; font-size: 13px; color: var(--muted); }
-.tb-addform textarea { width: 100%; resize: vertical; font-family: var(--mono); font-size: 12.5px; }
-.tb-addform .tb-opts { display: flex; flex-wrap: wrap; gap: 10px 22px; align-items: end; }
-.tb-addform label.chk { display: flex; gap: 7px; align-items: center; color: var(--text); }
-.tb-addform .muted { color: var(--muted); }
-.tb-add { margin-left: auto; background: #11795a; border-color: #11795a; color: #fff; }
-.tb-foot { color: var(--muted); font-size: 13px; }
 </style>
 </head>
 <body>
-<div class="page">
-  <header class="hdr">
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <symbol id="i-system" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/></symbol>
+  <symbol id="i-day" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></symbol>
+  <symbol id="i-night" viewBox="0 0 24 24"><path d="M20 14.5A8.5 8.5 0 1 1 9.5 4a7 7 0 0 0 10.5 10.5z"/></symbol>
+  <symbol id="i-export" viewBox="0 0 24 24"><path d="M12 4v11M7.5 10.5L12 15l4.5-4.5M4 19h16"/></symbol>
+  <symbol id="i-hide" viewBox="0 0 24 24"><path d="M3 12s3.5-6.5 9-6.5S21 12 21 12s-3.5 6.5-9 6.5S3 12 3 12zM4 20L20 4"/></symbol>
+  <symbol id="i-close" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></symbol>
+</svg>
+<div id="work" tabindex="0" role="region" aria-label="Dashboard">
+  <header class="hdr"><div class="hbar">
     <h1>AIOStreams Live Flows</h1>
-    <div class="tabs" role="tablist" aria-label="View" id="tabs" hidden><button type="button" role="tab" id="tabLive" aria-selected="true">Live</button><button type="button" role="tab" id="tabTb" aria-selected="false">TorBox</button></div>
     <span class="tag good" id="fresh">CONNECTING</span>
     <span class="tag" id="demo" hidden>SIMULATED DATA</span>
+    <div class="tabs" role="tablist" aria-label="View" id="tabs" hidden><button type="button" role="tab" id="tabLive" aria-selected="true">Live</button><button type="button" role="tab" id="tabTb" aria-selected="false">TorBox</button></div>
+    <span class="meta1" id="uptime" title="How long AIOStreams has been running" hidden>Uptime <b id="uptimeVal"></b></span>
     <div class="right">
-      <span class="clock"><span class="upd">Updates every 2 s · </span><b id="clock">--:--:--</b></span>
-      <button class="btn" id="anon" type="button" aria-pressed="false">Hide viewers and titles</button>
+      <span class="meta1 clock" title="Updates every 2 seconds"><b id="clock">--:--:--</b></span>
+      <button class="btn" id="theme" type="button"><svg class="ico" aria-hidden="true"><use href="#i-system" id="themeIco"/></svg><span class="lbl" id="themeLbl">System</span></button>
+      <button class="btn liveonly" id="export" type="button" title="Export logs"><svg class="ico" aria-hidden="true"><use href="#i-export"/></svg><span class="lbl">Export logs</span></button>
+      <button class="btn" id="anon" type="button" aria-pressed="false" title="Hide viewers and titles"><svg class="ico" aria-hidden="true"><use href="#i-hide"/></svg><span class="lbl">Hide viewers and titles</span></button>
     </div>
-  </header>
+  </div></header>
 
+<main class="page">
   <section id="tbView" aria-label="TorBox">
     <section class="strip tb-strip" aria-label="TorBox summary">
       <div class="cell"><small>Plan</small><b id="tbPlan">–</b></div>
@@ -337,20 +457,52 @@ body.tb .hdr .right .clock { display: none; }
     <div class="tb-foot" id="tbFetched"></div>
   </section>
 
+  <section class="verdict" id="verdict" aria-label="Status"><span class="sym" id="vsym">…</span><div><strong id="vtext">Waiting for the first reading</strong><span class="sub" id="vsub"></span></div></section>
+
   <section class="strip" aria-label="Summary">
-    <div class="cell verdict" id="verdict"><span class="sym" id="vsym">…</span><div><strong id="vtext">Waiting for the first reading</strong><span class="sub" id="vsub"></span></div></div>
-    <div class="cell"><small>Viewers now</small><b id="sViewers">–</b></div>
+    <div class="cell"><small>Viewers now</small><b id="sViewers">–</b><span class="note" id="sWaiting"></span></div>
     <div class="cell"><small>Outgoing bandwidth</small><b><span id="sOut">–</span><em>Mbit/s</em></b></div>
-    <div class="cell"><small>Waiting</small><b id="sWaiting">–</b></div>
-    <div class="cell"><small>Total traffic (last 30 days)</small><b><span id="sMonth">–</span><em>GB</em></b><div class="sbar" id="sSplitBar"></div><ul class="slist" id="sSplit"></ul></div>
+    <div class="cell"><small>Requests (24 h)</small><b id="sReq">–</b><span class="note" id="sRps"></span></div>
+    <div class="cell" id="kCache" hidden><small>Cache hit ratio</small><b><span id="sCache">–</span><em>%</em></b><div class="bar"><i id="sCacheBar"></i></div></div>
+    <div class="cell"><small>Addon response (24 h)</small><b><span id="sLat">–</span><em>ms</em></b></div>
+    <div class="cell" id="kErr"><small>Addon errors (24 h)</small><b><span id="sErr">–</span><em>%</em></b><span class="note" id="sErrN"></span></div>
+    <div class="cell" id="kTraffic"><small>Total traffic (last 30 days)</small><b><span id="sMonth">–</span><em>GB</em></b><div class="sbar" id="sSplitBar"></div><ul class="slist" id="sSplit"></ul></div>
   </section>
 
-  <section class="server" id="server" aria-label="Server usage" hidden></section>
+  <section class="p" id="telemetry" aria-label="Request volume" hidden>
+    <div class="ph"><h2>Requests and response time</h2>
+      <div class="seg" role="group" aria-label="Time range" id="ranges"><button type="button" id="r1h" aria-pressed="true">1h</button><button type="button" id="r6h" aria-pressed="false">6h</button><button type="button" id="r24h" aria-pressed="false">24h</button></div></div>
+    <div class="legend"><span><i style="background:var(--out)"></i>Requests per minute</span><span><i style="background:var(--in)"></i>Cache hits per minute</span><span><i style="background:var(--c4)"></i>Response time, ms</span></div>
+    <div class="plot" id="tele"><svg id="tsvg" role="img" aria-label="Requests and cache hits per minute, and response time in milliseconds, over the chosen time range."></svg><div class="tip" id="ttip"></div></div>
+  </section>
 
-  <section class="p" aria-label="Path of a stream">
-    <div class="ph"><h2>Stream path</h2></div>
+  <div class="two">
+    <section class="p" aria-label="Server load and health">
+      <div class="ph"><h2>Server load and health</h2></div>
+      <div id="server" hidden></div>
+      <div class="empty" id="noserver">No server figures yet.</div>
+    </section>
+    <section class="p" aria-label="Addon health">
+      <div class="ph"><h2>Addon health</h2><span>Last 24 hours</span></div>
+      <div class="tablewrap"><table class="cards-phone">
+        <thead><tr><th>Addon</th><th class="num">Requests</th><th class="num">Errors</th><th class="num">Avg response</th><th>State</th></tr></thead>
+        <tbody id="addons"></tbody>
+      </table></div>
+      <div class="empty" id="noaddons" hidden>No addon data yet.</div>
+    </section>
+  </div>
+
+  <section class="p" aria-label="Filters and stream path">
+    <div class="ph"><h2>Live flows</h2></div>
+    <div class="tools" role="search">
+      <input type="search" id="fText" placeholder="Search title or source" aria-label="Search title or source">
+      <select id="fSource" aria-label="Source"><option value="">All sources</option></select>
+      <select id="fRes" aria-label="Resolution"><option value="">All resolutions</option><option>4K</option><option>1080p</option><option>720p</option><option>Other</option></select>
+      <select id="fState" aria-label="Stream state"><option value="">All states</option><option value="streaming">Streaming</option><option value="paused">Waiting</option><option value="idle">Idle</option></select>
+      <button class="btn" type="button" id="fClear" disabled>Clear</button>
+    </div>
     <div class="paths" id="paths"></div>
-    <div class="empty" id="nopaths" hidden>No streams since this page was opened.</div>
+    <div class="empty" id="nopaths" hidden></div>
   </section>
 
   <section class="p" aria-label="Who is watching">
@@ -362,36 +514,21 @@ body.tb .hdr .right .clock { display: none; }
     <div class="empty" id="noview" hidden></div>
   </section>
 
-  <section class="p" id="torbox" aria-label="TorBox" hidden>
-    <div class="ph"><h2>TorBox</h2><span id="tbChecked"></span></div>
-    <div class="tbx" id="tbx"></div>
-    <p class="tbnote" id="tbxNote" hidden></p>
+  <section class="p" id="pipeline" aria-label="Request pipeline" hidden>
+    <div class="ph"><h2>Request pipeline</h2><select id="fResult" aria-label="Result"><option value="">All results</option><option value="cached">Cached</option><option value="uncached">Uncached</option><option value="failed">Failed</option></select></div>
+    <div class="vscroll" id="flows" tabindex="0" role="region" aria-label="Requests"></div>
+    <div class="empty" id="noflows" hidden>No requests match these filters.</div>
   </section>
 
-  <div class="lower">
+  <div class="two">
     <section class="p" aria-label="Recent traffic">
-      <div class="ph"><h2>Outgoing bandwidth, last 15 minutes</h2><span>Mbit/s · hover for values</span></div>
-      <div id="chart"><svg id="svg" role="img" aria-label="Line chart of the outgoing bandwidth over the last 15 minutes."></svg><div class="tip" id="tip"></div></div>
+      <div class="ph"><h2>Outgoing bandwidth, last 15 minutes</h2><span>Mbit/s</span></div>
+      <div class="plot" id="chart"><svg id="svg" role="img" aria-label="Line chart of the outgoing bandwidth over the last 15 minutes."></svg><div class="tip" id="tip"></div></div>
     </section>
     <section class="p" aria-label="Daily traffic">
       <div class="ph"><h2>Traffic per day</h2><span class="dnav"><button type="button" id="dPrev" aria-label="Previous 30 days">‹</button><span id="dailyTotal">Last 30 days</span><button type="button" id="dNext" aria-label="Next 30 days" disabled>›</button></span></div>
       <div class="legend" id="dLegend"></div>
-      <div id="daily"><svg id="dsvg" role="img" aria-label="Bar chart of data served per day, 30 days at a time, split by source."></svg><div class="tip" id="dtip"></div></div>
-    </section>
-  </div>
-
-  <div class="split">
-    <section class="p" aria-label="Addon health">
-      <div class="ph"><h2>Addon health</h2><span>Last 24 hours</span></div>
-      <div class="tablewrap"><table class="cards-phone">
-        <thead><tr><th>Addon</th><th class="num">Requests</th><th class="num">Errors</th><th class="num">Avg response</th><th>State</th></tr></thead>
-        <tbody id="addons"></tbody>
-      </table></div>
-      <div class="empty" id="noaddons" hidden>No addon data yet.</div>
-    </section>
-    <section class="p" aria-label="Recent events">
-      <div class="ph"><h2>Recent events</h2></div>
-      <ul class="events" id="events"></ul>
+      <div class="plot" id="daily"><svg id="dsvg" role="img" aria-label="Bar chart of data served per day, 30 days at a time, split by source."></svg><div class="tip" id="dtip"></div></div>
     </section>
   </div>
 
@@ -401,14 +538,19 @@ body.tb .hdr .right .clock { display: none; }
       <thead><tr><th>Ended</th><th>Viewer</th><th>Source</th><th>File</th><th class="num">Served</th><th class="num">Length</th><th class="num">Requests</th><th>How it ended</th></tr></thead>
       <tbody id="history"></tbody>
     </table></div>
-    <div class="empty" id="nohistory" hidden>No finished streams yet.</div>
+    <div class="empty" id="nohistory" hidden></div>
   </section>
 
-  <section class="notes" aria-label="How to read this">
-    <p><strong>Position</strong> is how far delivery has got, which runs ahead of the picture because players read ahead. <strong>Waiting</strong> means the player holds the connection open but isn't taking data: it has paused, or its buffer is full. Only the player knows if it is really buffering.</p>
+  <footer class="notes">
     <p class="credit">Unofficial, not affiliated with AIOStreams<span id="ver"></span>. <a href="https://db-ip.com">IP Geolocation by DB-IP</a> (CC BY 4.0). Flags from flag-icons (MIT).</p>
-  </section>
+  </footer>
+</main>
 </div>
+
+<dialog id="drawer" class="vscroll" aria-labelledby="dKind">
+  <div class="dhead"><h2 id="dKind">Stream details</h2><button class="btn" type="button" id="dClose" aria-label="Close details"><svg class="ico" aria-hidden="true"><use href="#i-close"/></svg></button></div>
+  <div id="dBody"></div>
+</dialog>
 
 <script>
 const $ = id => document.getElementById(id);
@@ -418,9 +560,11 @@ const pad = n => String(n).padStart(2, "0");
 const hms = d => pad(d.getHours()) + ":" + pad(d.getMinutes()) + ":" + pad(d.getSeconds());
 const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
 const gb = b => (b / 2 ** 30).toFixed(1) + " GB";
+const num = v => typeof v === "number" && isFinite(v) ? v : null;
+const grp = v => num(v) === null ? "–" : Math.round(v).toLocaleString("en-US");
 const pill = p => `<span class="pill ${esc(p[0])}"><i>${esc(p[1])}</i>${esc(p[2])}</span>`;
 const mbit = bps => (bps || 0) * 8 / 1e6;
-let anon = false, S = null, hover = null, dailyHover = null, failed = 0, busy = false, lastGood = 0;
+let anon = false, S = null, hover = null, teleHover = null, teleRange = "1h", dailyHover = null, failed = 0, busy = false, lastGood = 0;
 // A server that takes the request but never answers counts as a failure too.
 function ask(url, ms, options) {
   const c = new AbortController();
@@ -431,7 +575,73 @@ function ask(url, ms, options) {
 const maskEvent = text => text.replace(/\S+ (started|finished) [^]*/, "A viewer $1 a stream").replace(/^\S+ made a new/, "A viewer made a new")
   .replace(/^TorBox: added [^]*/, "TorBox: a torrent was added")
   .replace(/^TorBox: [^]* (?:reannounced|resumed|deleted|renamed to [^]*|started from the queue|removed from the queue)$/, "TorBox: a torrent was changed");
-const seenSources = new Set();
+const seenSources = new Set(), allSources = new Set();
+
+// Writes a list only when it changed, and gives the keyboard focus back to the same row: the page redraws every 2 seconds.
+const drawn = {};
+function put(id, html) {
+  if (drawn[id] === html) return false;
+  drawn[id] = html;
+  const el = $(id), at = document.activeElement, key = at && at.closest && el.contains(at) ? (at.closest("[data-open]") || {}).dataset : null;
+  el.innerHTML = html;
+  if (key) { const row = openRow(key.open, el); if (row) row.focus({ preventScroll: true }); }
+  return true;
+}
+const openRow = (key, root) => { const row = [...root.querySelectorAll("[data-open]")].find(r => r.dataset.open === key); return row && (row.querySelector("button") || row); };
+
+// ----- Theme: one button steps through System, Day and Night. The choice is kept in this browser. themeBoot in the head sets the first paint by the same rule. -----
+const darkOS = window.matchMedia("(prefers-color-scheme: dark)");
+const THEMES = [["system", "System"], ["day", "Day"], ["night", "Night"]];
+let theme = "system";
+try { const t = localStorage.getItem("flows-theme"); if (t === "day" || t === "night") theme = t; } catch (e) {}
+function applyTheme() {
+  const night = theme === "night" || (theme === "system" && darkOS.matches);
+  document.documentElement.setAttribute("data-theme", night ? "night" : "day");
+  $("themeColor").setAttribute("content", night ? "#06080F" : "#F8FAFC");
+  const at = THEMES.findIndex(t => t[0] === theme), name = THEMES[at][1], next = THEMES[(at + 1) % 3][1];
+  $("themeIco").setAttribute("href", "#i-" + theme);
+  $("themeLbl").textContent = name;
+  $("theme").title = `Theme: ${name}. Click for ${next}`;
+}
+function setTheme(t) {
+  theme = t;
+  try { localStorage.setItem("flows-theme", t); } catch (e) {}
+  applyTheme();
+}
+$("theme").addEventListener("click", () => setTheme(THEMES[(THEMES.findIndex(t => t[0] === theme) + 1) % 3][0]));
+darkOS.addEventListener("change", () => { if (theme === "system") applyTheme(); });
+applyTheme();
+
+// ----- Events seen during this visit, newest first, for Export logs. The server sends its latest 15 each time. -----
+const LOG_MAX = 200;
+let log = [];
+function mergeLog(events) {
+  const id = e => e.t + "|" + e.level + "|" + e.text, have = new Set(log.map(id)), oldest = log.length >= LOG_MAX ? log[log.length - 1].t : 0;
+  const fresh = (events || []).filter(e => !have.has(id(e)) && e.t >= oldest);
+  if (!fresh.length) return;
+  log = [...fresh, ...log].sort((a, b) => b.t - a.t).slice(0, LOG_MAX);
+}
+
+// ----- Filters. They only change the lists: the figures at the top always count everything. -----
+const resolutionOf = name => {
+  const m = /(?:^|[^a-z0-9])(2160p|4k|uhd|1080p|720p)(?![a-z0-9])/i.exec(name || "");
+  return !m ? "Other" : /^(1080|720)p$/i.test(m[1]) ? m[1].toLowerCase() : "4K";
+};
+const filters = () => ({ text: anon ? "" : $("fText").value.trim().toLowerCase(), source: $("fSource").value, res: anon ? "" : $("fRes").value, state: $("fState").value });
+const hit = (f, title, source, res) => (!f.source || source === f.source) && (!f.res || res === f.res) && (!f.text || (title + " " + source).toLowerCase().includes(f.text));
+function renderFilters() {
+  const was = $("fSource").value;
+  if (put("fSource", `<option value="">All sources</option>` + [...allSources].sort().map(s => `<option>${esc(s)}</option>`).join(""))) $("fSource").value = was;
+  // Titles are hidden, so nothing may be found by them either.
+  $("fText").disabled = $("fRes").disabled = anon;
+  $("fClear").disabled = !["fText", "fSource", "fRes", "fState"].some(id => $(id).value);
+}
+
+const lists = () => {
+  const s = S || {};
+  return { streams: (s.viewers || {}).streams || [], finished: (s.stats || {}).history || [], flows: (s.telemetry || {}).flows || [] };
+};
+const FINISHED_MAX = 5;
 
 function dur(ms) {
   const m = Math.max(0, Math.floor(ms / 60000));
@@ -450,6 +660,13 @@ const ACT = {
   paused: ["warn", "▲", "Waiting"],
   idle: ["warn", "▲", "Idle"],
 };
+const ENDS = { idle: ["", "✓", "Player stopped"], stopped: ["warn", "▲", "Stopped by admin"], stale: ["warn", "▲", "Connection lost"], error: ["crit", "✕", "Error"], limit: ["warn", "▲", "Hit a limit"], banned: ["crit", "✕", "Banned"] };
+const RESULTS = { cached: ["", "✓", "Cached"], uncached: ["warn", "▲", "Uncached"], failed: ["crit", "✕", "Failed"], running: ["run", "›", "Running"] };
+const actOf = v => ACT[v.activity] || ["warn", "▲", v.activity || "Unknown"];
+const endOf = h => ENDS[h.reason] || ["warn", "▲", h.reason || "Unknown"];
+const msText = v => num(v) === null ? "–" : grp(v) + " ms";
+const pctOf = v => v.size ? clamp(100 * v.pos / v.size, 0, 100) : 0;
+const when = d => pad(d.getDate()) + "." + pad(d.getMonth() + 1) + " " + hms(d).slice(0, 5);
 
 // The addons AIOStreams calls, with the Addon health table's limits: 20 % errors or more = failing, 5 % = some errors.
 function addonHealth(addons) {
@@ -479,35 +696,16 @@ function torboxHealth(t) {
   return { state, title, sub, detail, days, exp, report, issues };
 }
 
-function renderTorbox(t, tb) {
-  $("torbox").hidden = !t;
-  if (!t) return;
-  const n = t.torrents, cell = (label, value, cls, wide) => `<div${wide ? ' class="wide"' : ""}><span>${label}</span><b${cls ? ` class="${cls}"` : ""}>${esc(value)}</b></div>`;
-  const svc = !t.status ? ["", "Unknown"] : tb.issues.some(i => i.status === "downtime") ? ["crit", "Down"] : tb.issues.length ? ["warn", tb.issues.every(i => i.status === "maintenance") ? "Maintenance" : "Degraded"] : ["", "Operational"];
-  const ends = tb.exp && !isNaN(tb.exp) ? tbDay(tb.exp) + (tb.days >= 0 ? ` (${Math.floor(tb.days)} days)` : "") : "–";
-  $("tbx").innerHTML =
-    cell("Plan", t.account ? t.account.plan || "Unknown" : "–") +
-    cell(t.account && t.account.renews ? "Plan renews" : "Plan ends", ends, t.account && t.account.renews ? "" : tb.days !== null && tb.days < 0 ? "crit" : tb.days !== null && tb.days < 7 ? "warn" : "") +
-    cell("Service", svc[1], svc[0]) +
-    cell("API key", t.error ? (t.error.startsWith("TorBox refused") ? "Refused" : "No answer") : "Works", t.error ? "crit" : "") +
-    cell("Torrents", n ? n.total : "–") +
-    cell("Downloading", n ? n.downloading : "–") +
-    cell("Inactive", n ? n.inactive : "–", n && n.inactive ? "warn" : "") +
-    cell("Failed", n ? n.failed : "–", n && n.failed ? "crit" : "");
-  $("tbChecked").textContent = t.checked ? "Checked at " + hms(new Date(t.checked)) + ", every minute" : "";
-  const note = tb.issues.length ? tb.issues.map(i => i.name + ": " + i.status).join(", ") + (tb.report ? ` · "${tb.report.title}"` + (tb.report.ends ? " until " + tbDay(tb.report.ends) : "") : "") : "";
-  $("tbxNote").hidden = !note; $("tbxNote").textContent = note;
-}
-
-function renderPaths(list, known, health, tb) {
+function renderPaths(list, known, health, tb, only) {
   list.forEach(v => seenSources.add(v.source));
-  const names = [...seenSources].sort();
+  const names = [...seenSources].sort().filter(n => !only || n === only);
   const light = !known ? ["off", "AIOStreams not working: its feed doesn't answer"]
     : health.failing.length ? ["off", "AIOStreams addons failing: its feed answers; " + health.text]
     : health.errors.length ? ["warn", "AIOStreams addons have some errors: its feed answers; " + health.text]
     : ["on", "AIOStreams OK: its feed answers; " + health.text];
   $("nopaths").hidden = names.length > 0;
-  $("paths").innerHTML = names.map(name => {
+  $("nopaths").textContent = seenSources.size ? "No streams match these filters." : "No streams since this page was opened.";
+  put("paths", names.map(name => {
     const here = list.filter(v => v.source === name), rate = known ? here.reduce((a, v) => a + mbit(v.bps), 0) : null;
     const quiet = rate === null || Math.round(rate) === 0 ? " quiet" : "";
     const tbLight = tb && name === tb.label ? (tb.state === false ? "off" : tb.state === "warn" ? "warn" : "on") : null;
@@ -517,20 +715,66 @@ function renderPaths(list, known, health, tb) {
       `<div class="node"><i class="led ${light[0]}" role="img" title="${esc(light[1])}" aria-label="${esc(light[1])}"></i><strong>AIOStreams</strong></div>` +
       `<div class="link"><b>${n0(rate)}</b><div class="pipe out${quiet}"><svg height="6"><line x1="0" y1="3" x2="100%" y2="3"/></svg></div><span>Mbit/s</span></div>` +
       `<div class="node"><strong>Viewers</strong><span>${known ? here.length + " playing" : "unknown"}</span></div></div>`;
-  }).join("");
+  }).join(""));
 }
 
-function renderServer(sys) {
-  const box = $("server");
-  box.hidden = !sys;
+// A small chart of the last few minutes, as AIOStreams keeps them. Both run from 0 to 100 %.
+function spark(points) {
+  const p = points.filter(v => num(v) !== null);
+  if (p.length < 2) return "";
+  const d = p.map((v, i) => (i ? "L" : "M") + (100 * i / (p.length - 1)).toFixed(1) + " " + (33 - 32 * clamp(v, 0, 100) / 100).toFixed(1)).join("");
+  return `<svg class="spark" viewBox="0 0 100 34" preserveAspectRatio="none" aria-hidden="true"><path class="fill" d="${d}L100 34L0 34Z"/><path d="${d}"/></svg>`;
+}
+function upFor(s) {
+  const d = Math.floor(s / 86400), h = Math.floor(s % 86400 / 3600), m = Math.floor(s % 3600 / 60);
+  return d ? `${d} d ${h} h` : h ? `${h} h ${pad(m)} min` : `${m} min`;
+}
+function renderServer(sys, tele) {
+  $("server").hidden = !sys; $("noserver").hidden = !!sys;
+  $("uptime").hidden = !sys || num(sys.uptime_s) === null;
   if (!sys) return;
-  const hot = v => v >= 90 ? "crit" : v >= 75 ? "warn" : "";
-  const row = (label, text, pct) => `<div class="meter"><div><span>${label}</span><b>${esc(text)}</b></div><div class="bar ${hot(pct)}"><i style="width:${clamp(pct, 0, 100).toFixed(1)}%"></i></div></div>`;
+  if (num(sys.uptime_s) !== null) $("uptimeVal").textContent = upFor(sys.uptime_s);
+  const hot = v => v >= 90 ? "crit" : v >= 75 ? "warn" : "", recent = sys.recent || [];
+  const row = (label, text, pct, line) => `<div class="meter"><div><span>${label}</span><b>${esc(text)}</b></div><div class="bar ${hot(pct)}"><i style="width:${clamp(pct, 0, 100).toFixed(1)}%"></i></div>${line || ""}</div>`;
   const size = b => (b / 2 ** 30).toFixed(b < 10 * 2 ** 30 ? 1 : 0);
-  box.innerHTML =
-    row("CPU usage", `${sys.cpu_pct ?? "–"}% · load ${sys.load1 ?? "–"}`, sys.cpu_pct || 0) +
-    row("Memory usage", sys.mem_total ? `${size(sys.mem_used || 0)} of ${size(sys.mem_total)} GB` : "–", sys.mem_total ? 100 * (sys.mem_used || 0) / sys.mem_total : 0) +
-    row("Disk usage", sys.disk_total ? `${size(sys.disk_used || 0)} of ${size(sys.disk_total)} GB` : "–", sys.disk_total ? 100 * (sys.disk_used || 0) / sys.disk_total : 0);
+  const fact = (label, text) => `<div><dt>${label}</dt><dd>${esc(text)}</dd></div>`;
+  const facts = (num(sys.load1) !== null ? fact("System load", sys.load1 + (sys.cores ? ` on ${sys.cores} cores` : "")) : "") +
+    (num(sys.app_cpu_pct) !== null ? fact("AIOStreams CPU", sys.app_cpu_pct + "%") : "") +
+    (num(sys.app_mem) !== null ? fact("AIOStreams memory", grp(sys.app_mem / 2 ** 20) + " MB") : "") +
+    (tele ? fact("Event loop lag", tele.loop_lag_ms + " ms") + fact("Debrid connections", tele.debrid_connections) + fact("Usenet connections", tele.usenet_connections) : "");
+  put("server",
+    row("CPU usage", `${sys.cpu_pct ?? "–"}%`, sys.cpu_pct || 0, spark(recent.map(r => r[1]))) +
+    row("Memory usage", sys.mem_total ? `${size(sys.mem_used || 0)} of ${size(sys.mem_total)} GB` : "–", sys.mem_total ? 100 * (sys.mem_used || 0) / sys.mem_total : 0, sys.mem_total ? spark(recent.map(r => 100 * r[2] / sys.mem_total)) : "") +
+    row("Disk usage", sys.disk_total ? `${size(sys.disk_used || 0)} of ${size(sys.disk_total)} GB` : "–", sys.disk_total ? 100 * (sys.disk_used || 0) / sys.disk_total : 0) +
+    (facts ? `<dl class="facts">${facts}</dl>` : ""));
+}
+
+// Over all addons: the average response weighted by requests, and the share of requests that failed.
+function addonTotals(addons) {
+  let requests = 0, errors = 0, timed = 0, ms = 0;
+  for (const a of addons) {
+    const r = num(a.requests) || 0;
+    requests += r; errors += num(a.errors) || 0;
+    if (num(a.latency_ms) !== null && r) { timed += r; ms += r * a.latency_ms; }
+  }
+  return { requests, errors, rate: requests ? 100 * errors / requests : null, latency: timed ? ms / timed : null };
+}
+
+// Simulated figures for what AIOStreams doesn't report. The server sends them in demo mode only; without them these parts stay hidden.
+function renderTelemetry(t, f, flows) {
+  for (const id of ["telemetry", "pipeline", "kCache"]) $(id).hidden = !t;
+  $("sRps").textContent = t ? t.requests_per_s + " req/s" : "";
+  if (!t) return;
+  $("sCache").textContent = t.cache_hit_pct; $("sCacheBar").style.width = clamp(t.cache_hit_pct, 0, 100) + "%";
+  const want = $("fResult").value, list = flows.filter(q => hit(f, q.title || "", q.source + " " + q.addon, q.resolution) && (!want || q.status === want));
+  put("flows", list.map(q => {
+    let next = true;
+    const stages = q.stages.map(s => { const now = s.state === "waiting" && next; if (now) next = false; return `<li class="${now ? "now" : esc(s.state)}" title="${esc(s.detail)}"><span>${esc(s.name)}</span><b>${s.ms === null ? "–" : msText(s.ms)}</b></li>`; }).join("");
+    return `<div class="req" data-open="${esc(q.key)}"><div><button class="open" type="button">${anon ? "Hidden" : esc(q.title || "Hidden")}</button><span class="sub">${anon ? "" : esc(q.resolution) + " · "}${esc(q.addon)} · ${hms(new Date(q.t))}</span></div>` +
+      `<ol class="stages">${stages}</ol><div class="end"><span>${q.total_ms === null ? "" : msText(q.total_ms)}</span>${pill(RESULTS[q.status] || RESULTS.failed)}</div></div>`;
+  }).join(""));
+  $("noflows").hidden = list.length > 0;
+  drawTele();
 }
 
 function render() {
@@ -550,6 +794,11 @@ function render() {
 
   const feed = s.viewers || {}, list = feed.streams || [], stats = s.stats || {};
   const waiting = list.filter(v => v.activity !== "streaming").length;
+  mergeLog(s.events);
+  const shown = lists(), f = filters();
+  list.forEach(v => allSources.add(v.source));
+  (stats.history || []).forEach(h => allSources.add(h.source));
+  renderFilters();
   const health = addonHealth(stats.addons || []);
   const tb = torboxHealth(s.torbox);
   if (tb) tb.label = s.torbox.label;
@@ -561,62 +810,169 @@ function render() {
   else if (tb && tb.state === false) { cls = "crit"; sym = "✕"; title = tb.title; sub = tb.sub; }
   else if (health.errors.length) { cls = "warn"; sym = "▲"; title = health.errors.length > 1 ? health.errors.length + " addons have errors" : "Addon errors: " + (health.errors[0].name || "Unknown"); sub = health.text.charAt(0).toUpperCase() + health.text.slice(1); }
   else if (tb && tb.state === "warn") { cls = "warn"; sym = "▲"; title = tb.title; sub = tb.sub; }
-  $("verdict").className = "cell verdict " + cls;
+  $("verdict").className = "verdict " + cls;
   $("vsym").textContent = sym; $("vtext").textContent = title; $("vsub").textContent = sub;
 
   $("sViewers").textContent = feed.ok ? list.length : "–";
   $("sOut").textContent = n0(s.to_viewers);
-  $("sWaiting").textContent = feed.ok ? waiting : "–";
+  $("sWaiting").textContent = feed.ok && list.length ? waiting + " waiting" : "";
+  $("sReq").textContent = grp(stats.requests_24h);
+  const all = addonTotals(stats.addons || []);
+  $("sLat").textContent = grp(all.latency);
+  $("sErr").textContent = all.rate === null ? "–" : all.rate.toFixed(1);
+  $("sErrN").textContent = all.rate === null ? "" : `${grp(all.errors)} of ${grp(all.requests)}`;
   $("sMonth").textContent = stats.bandwidth ? Math.round((stats.bandwidth.total || 0) / 2 ** 30) : "–";
-  renderPaths(list, !!feed.ok, health, tb);
-  renderTorbox(s.torbox, tb);
-  renderServer(stats.system);
+  renderPaths(list, !!feed.ok, health, tb, f.source);
+  renderServer(stats.system, s.telemetry);
+  renderTelemetry(s.telemetry, f, shown.flows);
 
-  $("viewers").innerHTML = list.map((v, i) => {
-    const pct = v.size ? clamp(100 * v.pos / v.size, 0, 100) : 0, a = ACT[v.activity] || ["warn", "▲", v.activity || "Unknown"];
-    const who = whoCell(flag(v.country), anon ? "Viewer " + (i + 1) : esc(v.ip || "Unknown"), anon ? "" : esc(v.user || ""));
-    const what = anon ? "Hidden" : `<span class="fname">${esc(v.file || "Unknown file")}</span>`;
+  // Numbered before filtering, so "Viewer 2" stays the same viewer.
+  const rows = shown.streams.map((v, i) => [v, i]).filter(([v]) => hit(f, v.file || "", v.source, resolutionOf(v.file)) && (!f.state || v.activity === f.state));
+  put("viewers", rows.map(([v, i]) => {
+    const pct = pctOf(v), who = whoCell(flag(v.country), anon ? "Viewer " + (i + 1) : esc(v.ip || "Unknown"), anon ? "" : esc(v.user || ""));
     const since = v.started ? dur(Date.now() - v.started) : "";
-    return `<tr><td>${who}</td><td>${esc(v.source)}</td><td>${what}<span class="sub">${v.size ? gb(v.size) : "size unknown"}${since ? " · " + since : ""}</span></td>` +
+    return `<tr data-open="${esc(v.key)}"><td>${who}</td><td>${esc(v.source)}</td><td><button class="open fname" type="button">${anon ? "Hidden" : esc(v.file || "Unknown file")}</button><span class="sub">${v.size ? gb(v.size) : "size unknown"}${since ? " · " + since : ""}</span></td>` +
       `<td class="pos">${Math.round(pct)}%<div class="bar"><i style="width:${pct.toFixed(1)}%"></i></div></td>` +
-      `<td class="num">${n0(mbit(v.bps))} Mbit/s</td><td class="num">${esc(v.requests ?? "–")}</td><td>${pill(a)}</td></tr>`;
-  }).join("");
+      `<td class="num">${n0(mbit(v.bps))} Mbit/s</td><td class="num">${esc(v.requests ?? "–")}</td><td>${pill(actOf(v))}</td></tr>`;
+  }).join(""));
   const ne = $("noview");
-  ne.hidden = feed.ok && list.length > 0;
-  ne.textContent = feed.ok ? "Nobody is watching right now." : "Viewer feed unavailable: " + (feed.error || "unknown error");
+  ne.hidden = rows.length > 0 && !!feed.ok;
+  ne.textContent = !feed.ok ? "Viewer feed unavailable: " + (feed.error || "unknown error") : shown.streams.length ? "No streams match these filters." : "Nobody is watching right now.";
 
-  const addons = stats.addons || [];
-  $("addons").innerHTML = addons.map(a => {
-    const rate = a.error_rate || 0, st = rate >= 20 ? ["crit", "✕", "Failing"] : rate >= 5 ? ["warn", "▲", "Some errors"] : ["", "✓", "Healthy"];
+  const addons = stats.addons || [], slowest = Math.max(1, ...addons.map(a => num(a.latency_ms) || 0));
+  put("addons", addons.map(a => {
+    const rate = a.error_rate || 0, st = rate >= 20 ? ["crit", "✕", "Failing"] : rate >= 5 ? ["warn", "▲", "Degraded"] : ["", "✓", "Online"], ms = num(a.latency_ms);
     return `<tr><td>${esc(a.name || "Unknown")}</td><td class="num">${esc(a.requests ?? "–")}</td><td class="num">${esc(a.errors ?? "–")} (${esc(rate)}%)</td>` +
-      `<td class="num">${a.latency_ms === null || a.latency_ms === undefined ? "–" : (a.latency_ms / 1000).toFixed(1) + " s"}</td><td>${pill(st)}</td></tr>`;
-  }).join("");
+      `<td class="num lat">${msText(ms)}${ms === null ? "" : `<div class="bar"><i style="width:${(100 * ms / slowest).toFixed(1)}%"></i></div>`}</td><td>${pill(st)}</td></tr>`;
+  }).join(""));
   $("noaddons").hidden = addons.length > 0;
 
-  const ENDS = { idle: ["", "✓", "Player stopped"], stopped: ["warn", "▲", "Stopped by admin"], stale: ["warn", "▲", "Connection lost"], error: ["crit", "✕", "Error"], limit: ["warn", "▲", "Hit a limit"], banned: ["crit", "✕", "Banned"] };
-  const hist = stats.history || [];
-  $("history").innerHTML = hist.map(h => {
-    const e = ENDS[h.reason] || ["warn", "▲", h.reason || "Unknown"];
-    const ended = h.ended ? new Date(h.ended) : null;
+  const hist = shown.finished.filter(h => hit(f, h.file || "", h.source, resolutionOf(h.file))).slice(0, FINISHED_MAX);
+  put("history", hist.map(h => {
     const who = whoCell(flag(h.country), anon ? "Viewer" : esc(h.ip || "Unknown"), anon ? "" : esc(h.user || ""));
-    return `<tr><td class="num" style="text-align:left">${ended ? pad(ended.getDate()) + "." + pad(ended.getMonth() + 1) + " " + hms(ended).slice(0, 5) : "–"}</td><td>${who}</td><td>${esc(h.source)}</td>` +
-      `<td><span class="fname">${anon ? "Hidden" : esc(h.file || "Unknown file")}</span></td><td class="num">${gb(h.served || 0)}</td>` +
-      `<td class="num">${h.started && h.ended ? dur(h.ended - h.started) : "–"}</td><td class="num">${esc(h.requests ?? "–")}</td><td>${pill(e)}</td></tr>`;
-  }).join("");
+    return `<tr data-open="${esc("end-" + h.key)}"><td class="num" style="text-align:left">${h.ended ? when(new Date(h.ended)) : "–"}</td><td>${who}</td><td>${esc(h.source)}</td>` +
+      `<td><button class="open fname" type="button">${anon ? "Hidden" : esc(h.file || "Unknown file")}</button></td><td class="num">${gb(h.served || 0)}</td>` +
+      `<td class="num">${h.started && h.ended ? dur(h.ended - h.started) : "–"}</td><td class="num">${esc(h.requests ?? "–")}</td><td>${pill(endOf(h))}</td></tr>`;
+  }).join(""));
   $("nohistory").hidden = hist.length > 0;
+  $("nohistory").textContent = shown.finished.length ? "No finished streams match these filters." : "No finished streams yet.";
 
-  const syms = { good: "✓", warn: "▲", crit: "✕", info: "·" };
-  $("events").innerHTML = (s.events || []).map(e => {
-    const text = anon ? maskEvent(e.text) : e.text;
-    return `<li class="${esc(e.level)}"><time>${hms(new Date(e.t)).slice(0, 5)}</time><i>${syms[e.level] || "·"}</i><span>${esc(text)}</span></li>`;
-  }).join("") || `<li class="info"><time></time><i>·</i><span>Nothing since this started.</span></li>`;
   draw();
   drawDaily();
+  renderDrawer();
+}
+
+// ----- Details of one stream, finished stream or (in the demo) request. They follow the live figures while open. -----
+let opened = null;
+const kv = rows => `<dl class="kv">${rows.filter(r => r[1] !== null && r[1] !== undefined && r[1] !== "").map(([k, v]) => `<dt>${k}</dt><dd>${v}</dd>`).join("")}</dl>`;
+function findItem(key) {
+  const from = lists();
+  const live = from.streams.find(v => v.key === key); if (live) return ["stream", live];
+  const end = from.finished.find(h => "end-" + h.key === key); if (end) return ["finished", end];
+  const q = from.flows.find(x => x.key === key); if (q) return ["request", q];
+  return null;
+}
+function renderDrawer() {
+  if (!opened) return;
+  const now = findItem(opened.key), feedOk = !!(S && S.viewers && S.viewers.ok);
+  if (now) opened.item = now;
+  if (!opened.item) return;
+  const [kind, v] = opened.item, title = anon ? "Hidden" : esc((kind === "request" ? v.title : v.file) || "Unknown file");
+  const viewer = anon ? "" : [v.ip, v.user, v.country && v.country.toUpperCase()].filter(Boolean).map(esc).join(" · ");
+  const res = anon || (kind !== "request" && !v.file) ? "" : esc(kind === "request" ? v.resolution : resolutionOf(v.file));
+  const raw = anon ? "" : `<details${opened.raw ? " open" : ""}><summary>Raw data</summary><pre>${esc(JSON.stringify(v, null, 2))}</pre></details>`;
+  $("dKind").textContent = kind === "stream" ? "Stream details" : kind === "finished" ? "Finished stream" : "Request details";
+  let html = `<div class="dtitle">${title}</div>`;
+  if (kind === "stream") {
+    if (!now) html += `<p class="ended">${feedOk ? "This stream has ended. These are its last figures." : "No new figures from AIOStreams. These are the last ones."}</p>`;
+    html += kv([["State", pill(actOf(v))], ["Viewer", viewer], ["Source", esc(v.source)], ["Resolution", res], ["File size", v.size ? gb(v.size) : ""],
+      ["Position", v.size ? pctOf(v).toFixed(1) + "%" : ""], ["Served", num(v.served) === null ? "" : gb(v.served)], ["Speed now", n0(mbit(v.bps)) + " Mbit/s"],
+      ["Requests", esc(v.requests)], ["Started", v.started ? when(new Date(v.started)) + " (" + dur(Date.now() - v.started) + ")" : ""]]);
+  } else if (kind === "finished") {
+    html += kv([["How it ended", pill(endOf(v))], ["Viewer", viewer], ["Source", esc(v.source)], ["Resolution", res], ["File size", v.size ? gb(v.size) : ""], ["Served", gb(v.served || 0)],
+      ["Requests", esc(v.requests)], ["Started", v.started ? when(new Date(v.started)) : ""], ["Ended", v.ended ? when(new Date(v.ended)) : ""], ["Length", v.started && v.ended ? dur(v.ended - v.started) : ""]]);
+  } else {
+    const total = Math.max(1, v.stages.reduce((a, s) => a + (s.ms || 0), 0));
+    let at = 0;
+    html += kv([["Result", pill(RESULTS[v.status] || RESULTS.failed)], ["Addon", esc(v.addon)], ["Source", esc(v.source)], ["Resolution", res], ["Received", hms(new Date(v.t))], ["Total time", v.total_ms === null ? "" : msText(v.total_ms)]]) +
+      `<h3>Timing</h3><ol class="falls">${v.stages.map(s => {
+        const left = 100 * at / total, w = 100 * (s.ms || 0) / total; at += s.ms || 0;
+        return `<li class="${esc(s.state)}"><div><span>${esc(s.name)}</span><b>${s.ms === null ? "–" : msText(s.ms)}</b></div><span class="track">${s.ms ? `<i style="left:${Math.min(left, 99).toFixed(1)}%;width:${w.toFixed(1)}%"></i>` : ""}</span><span class="sub">${esc(s.detail)}</span></li>`;
+      }).join("")}</ol>` + (Object.keys(v.headers).length ? `<h3>Response headers</h3><dl class="kv raw">${Object.entries(v.headers).map(([k, x]) => `<dt>${esc(k)}</dt><dd>${esc(x)}</dd>`).join("")}</dl>` : "");
+  }
+  put("dBody", html + raw);
+}
+function openDrawer(key) {
+  opened = { key, item: null, raw: false };
+  renderDrawer();
+  if (!opened.item) { opened = null; return; }
+  $("drawer").showModal();
+}
+$("drawer").addEventListener("close", () => {
+  const key = opened && opened.key; opened = null;
+  const row = key && openRow(key, document); if (row) row.focus({ preventScroll: true });
+});
+// A click beside the drawer lands on the dialog itself, in its backdrop.
+$("drawer").addEventListener("click", ev => { if (ev.target === $("drawer") && ev.clientX < $("drawer").getBoundingClientRect().left) $("drawer").close(); });
+$("drawer").addEventListener("toggle", ev => { if (opened && ev.target.matches && ev.target.matches("details")) opened.raw = ev.target.open; }, true);
+$("dClose").addEventListener("click", () => $("drawer").close());
+
+// ----- Export: what this page knows, for a bug report. Never IPs, usernames, titles, host names or account details, whatever is shown. -----
+function exportData() {
+  const s = S || {}, feed = s.viewers || {}, stats = s.stats || {}, names = new Map();
+  const source = x => { if (x === "Debrid" || x === "Usenet" || x === "Other") return x; if (!names.has(x)) names.set(x, "Source " + (names.size + 1)); return names.get(x); };
+  const day = t => num(t) === null ? null : new Date(t).toISOString();
+  return {
+    exported: new Date().toISOString(), simulated: !!s.demo, aiostreams_version: s.version || null, status: $("fresh").textContent, summary: $("vtext").textContent,
+    last_update: day(s.updated), page_last_answer: lastGood ? day(lastGood) : null, failed_page_requests: failed,
+    feed: { ok: !!feed.ok, error: feed.error || null }, outgoing_mbit_s: num(s.to_viewers), requests_24h: num(stats.requests_24h),
+    system: stats.system || null, addons: stats.addons || null,
+    streams: (feed.streams || []).map(v => ({ source: source(v.source), state: v.activity, mbit_s: Math.round(mbit(v.bps)), requests: v.requests, started: day(v.started) })),
+    finished: (stats.history || []).map(h => ({ source: source(h.source), how: h.reason, requests: h.requests, started: day(h.started), ended: day(h.ended) })),
+    torbox: s.torbox ? { error: s.torbox.error || null, issues: (s.torbox.status && s.torbox.status.issues) || [] } : null,
+    events: log.map(e => ({ time: day(e.t), level: e.level, text: maskEvent(e.text) })),
+  };
+}
+function exportLogs() {
+  const url = URL.createObjectURL(new Blob([JSON.stringify(exportData(), null, 2)], { type: "application/json" })), a = document.createElement("a"), d = new Date();
+  a.href = url;
+  a.download = `live-flows-${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}-${pad(d.getHours())}${pad(d.getMinutes())}.json`;
+  document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 10000);
+}
+
+// Demo only. Counts and milliseconds have their own axis each, one above the other, over the same time.
+const TELE = { L: 44, R: 12, top: 10, h1: 130, gap: 22, h2: 64, B: 22 };
+function drawTele() {
+  const t = S && S.telemetry, p = t && t.series[teleRange];
+  if (!p || p.length < 2) return;
+  const { L, R, top, h1, gap, h2, B } = TELE, W = Math.max(280, $("tele").clientWidth), H = top + h1 + gap + h2 + B, y2 = top + h1 + gap;
+  const svg = $("tsvg"), tip = $("ttip"), t0 = p[0][0], t1 = p[p.length - 1][0], x = v => L + (W - L - R) * (v - t0) / (t1 - t0);
+  const nice = m => { const s = [5, 10, 20, 25, 50, 100, 200, 250, 500, 1000, 2000].find(q => m / q <= 4) || 5000; return [s, Math.ceil(m / s) * s]; };
+  const [s1, m1] = nice(Math.max(...p.map(q => q[1]))), [, m2] = nice(Math.max(...p.map(q => q[3])));
+  const y = v => top + h1 * (1 - v / m1), yy = v => y2 + h2 * (1 - v / m2);
+  const line = (k, fy) => p.map((q, i) => (i ? "L" : "M") + x(q[0]).toFixed(1) + " " + fy(q[k]).toFixed(1)).join("");
+  const area = (k, c) => `<path d="${line(k, y)}L${x(t1)} ${y(0)}L${x(t0)} ${y(0)}Z" fill="${c}" opacity=".13"/><path d="${line(k, y)}" fill="none" stroke="${c}" stroke-width="2" stroke-linejoin="round"/>`;
+  svg.setAttribute("viewBox", `0 0 ${W} ${H}`); svg.setAttribute("height", H);
+  const grid = (v, at, text) => `<line x1="${L}" x2="${W - R}" y1="${at}" y2="${at}" stroke="var(--line)"/><text x="${L - 6}" y="${at + 4}" text-anchor="end">${text}</text>`;
+  let s = "";
+  for (let g = 0; g <= m1; g += s1) s += grid(g, y(g), g);
+  s += grid(0, yy(0), 0) + grid(m2, yy(m2), m2);
+  s += area(1, "var(--out)") + area(2, "var(--in)") + `<path d="${line(3, yy)}" fill="none" stroke="var(--c4)" stroke-width="2" stroke-linejoin="round"/>`;
+  for (let i = 0; i <= 4; i++) { if (W < 500 && i % 2) continue; const at = t0 + (t1 - t0) * i / 4; s += `<text x="${x(at)}" y="${H - 5}" text-anchor="${i === 0 ? "start" : i === 4 ? "end" : "middle"}">${hms(new Date(at)).slice(0, 5)}</text>`; }
+  if (teleHover !== null) {
+    const q = p[clamp(Math.round(teleHover * (p.length - 1)), 0, p.length - 1)], px = x(q[0]), dot = (c, v) => `<div><span><i style="background:${c}"></i>${v[0]}</span><b>${v[1]}</b></div>`;
+    s += `<line x1="${px}" x2="${px}" y1="${top}" y2="${y2 + h2}" stroke="var(--muted)"/>`;
+    tip.innerHTML = `<div style="color:var(--muted)">${hms(new Date(q[0])).slice(0, 5)}</div>` + dot("var(--out)", ["Requests", q[1] + " per min"]) + dot("var(--in)", ["Cache hits", q[2] + " per min"]) + dot("var(--c4)", ["Response time", msText(q[3])]);
+    tip.style.display = "block";
+    tip.style.left = (px + tip.offsetWidth + 14 > W ? px - tip.offsetWidth - 10 : px + 10) + "px";
+  } else tip.style.display = "none";
+  svg.innerHTML = s;
 }
 
 function draw() {
   const box = $("chart"), svg = $("svg");
-  const h = (S && S.history) || [], W = Math.max(280, box.clientWidth), H = W < 600 ? 220 : 260, L = 38, R = 44, T = 18, B = 22;
+  const h = (S && S.history) || [], W = Math.max(280, box.clientWidth), H = W < 400 ? 220 : 290, L = 38, R = 44, T = 18, B = 22;
   svg.setAttribute("viewBox", `0 0 ${W} ${H}`); svg.setAttribute("height", H);
   const now = h.length ? h[h.length - 1][0] : Date.now(), span = 15 * 60000;
   const peak = Math.max(10, ...h.map(p => p[1] || 0));
@@ -627,12 +983,12 @@ function draw() {
   let d = "", on = false;
   h.forEach(p => { if (p[1] === null || p[1] === undefined) { on = false; return; } d += (on ? "L" : "M") + x(p[0]).toFixed(1) + " " + y(p[1]).toFixed(1); on = true; });
   let s = "";
-  for (let g = 0; g <= ymax; g += step) s += `<line x1="${L}" x2="${W - R}" y1="${y(g)}" y2="${y(g)}" stroke="#222b37"/><text x="${L - 6}" y="${y(g) + 4}" text-anchor="end">${g}</text>`;
+  for (let g = 0; g <= ymax; g += step) s += `<line x1="${L}" x2="${W - R}" y1="${y(g)}" y2="${y(g)}" stroke="var(--line)"/><text x="${L - 6}" y="${y(g) + 4}" text-anchor="end">${g}</text>`;
   [[15, "15 min ago", "start"], [10, "10 min", "middle"], [5, "5 min", "middle"], [0, "now", "end"]].filter(([m]) => W >= 500 || m !== 10).forEach(([m, t, a]) => { s += `<text x="${x(now - m * 60000)}" y="${H - 5}" text-anchor="${a}">${t}</text>`; });
-  s += `<path d="${d}" fill="none" stroke="#d95926" stroke-width="2" stroke-linejoin="round"/>`;
+  s += `<path d="${d}" fill="none" stroke="var(--accent)" stroke-width="2" stroke-linejoin="round"/>`;
   const e = h[h.length - 1];
   if (e && e[1] !== null && e[1] !== undefined) {
-    s += `<circle cx="${x(e[0])}" cy="${y(e[1])}" r="4" fill="#d95926" stroke="#121820" stroke-width="2"/><text class="end" x="${W - R + 8}" y="${y(e[1]) + 4}">${Math.round(e[1])}</text>`;
+    s += `<circle cx="${x(e[0])}" cy="${y(e[1])}" r="4" fill="var(--accent)" stroke="var(--panel)" stroke-width="2"/><text class="end" x="${W - R + 8}" y="${y(e[1]) + 4}">${Math.round(e[1])}</text>`;
   }
   const tip = $("tip");
   if (hover !== null && h.length) {
@@ -640,7 +996,7 @@ function draw() {
     let best = h[0];
     h.forEach(p => { if (Math.abs(p[0] - t) < Math.abs(best[0] - t)) best = p; });
     const px = x(best[0]);
-    s += `<line x1="${px}" x2="${px}" y1="${T}" y2="${H - B}" stroke="#9aa6b6"/>`;
+    s += `<line x1="${px}" x2="${px}" y1="${T}" y2="${H - B}" stroke="var(--muted)"/>`;
     tip.innerHTML = `<div style="color:var(--muted)">${hms(new Date(best[0]))}</div><div><span>Outgoing bandwidth</span><b>${n0(best[1])}</b></div>`;
     tip.style.display = "block";
     tip.style.left = (px + tip.offsetWidth + 14 > W ? px - tip.offsetWidth - 10 : px + 10) + "px";
@@ -652,7 +1008,7 @@ function draw() {
 // 30-day figures on top. ‹ › move by 30 days, back to the oldest stored day. Bars are split by source label where the server
 // has the split; the rest of a day is "Not split". Colours follow each label's size over everything stored, so they stay put.
 let dailyOffset = 0, dailyStore = [], dailySplit = {};
-const DAY = 864e5, DCOL = ["#3987e5", "#199e70", "#9a6ee0", "#c9a227", "#d95926"], DGREY = "#4a5566";
+const DAY = 864e5, DCOL = ["var(--c1)", "var(--c2)", "var(--c3)", "var(--c4)", "var(--c5)"], DGREY = "var(--rest)";
 async function loadDaily() {
   try { const r = await ask("api/daily", 8000); if (r.ok) { const j = await r.json(); dailyStore = j.days || []; dailySplit = j.split || {}; } } catch (e) {}
   drawDaily();
@@ -707,7 +1063,7 @@ function drawDaily() {
   const ymax = Math.ceil(peak / step) * step, slot = (W - L - R) / days.length, bar = Math.max(2, Math.min(slot - 2, 16));
   const y = v => H - B - (H - B - T) * v / ymax;
   let s = "";
-  for (let g = 0; g <= ymax; g += step) s += `<line x1="${L}" x2="${W - R}" y1="${y(g)}" y2="${y(g)}" stroke="#222b37"/><text x="${L - 6}" y="${y(g) + 4}" text-anchor="end">${g} GB</text>`;
+  for (let g = 0; g <= ymax; g += step) s += `<line x1="${L}" x2="${W - R}" y1="${y(g)}" y2="${y(g)}" stroke="var(--line)"/><text x="${L - 6}" y="${y(g) + 4}" text-anchor="end">${g} GB</text>`;
   days.forEach((d, i) => {
     if (!(d[1] > 0)) return;
     const x = L + slot * i + (slot - bar) / 2, h = Math.max(2, y(0) - y(GBS(d[1]))), r = Math.min(4, bar / 2, h), top = y(0) - h;
@@ -728,7 +1084,7 @@ function drawDaily() {
   if (dailyHover !== null && days[dailyHover]) {
     const d = days[dailyHover];
     tip.innerHTML = `<div style="color:var(--muted)">${label(d[0])}</div>` +
-      labels.map((l, k) => d[2][k] > 0 ? `<div><span><i style="display:inline-block;width:8px;height:8px;border-radius:2px;margin-right:6px;background:${l.color}"></i>${esc(l.name)}</span><b>${GBS(d[2][k]).toFixed(1)} GB</b></div>` : "").join("") +
+      labels.map((l, k) => d[2][k] > 0 ? `<div><span><i style="background:${l.color}"></i>${esc(l.name)}</span><b>${GBS(d[2][k]).toFixed(1)} GB</b></div>` : "").join("") +
       `<div><span>Total</span><b>${GBS(d[1]).toFixed(1)} GB</b></div>`;
     tip.style.display = "block";
     const px = L + slot * dailyHover + slot / 2;
@@ -767,12 +1123,27 @@ $("dNext").addEventListener("click", () => { dailyOffset = Math.max(0, dailyOffs
 $("anon").addEventListener("click", () => {
   anon = !anon;
   $("anon").setAttribute("aria-pressed", String(anon));
-  $("anon").textContent = anon ? "Show viewers and titles" : "Hide viewers and titles";
+  $("anon").title = anon ? "Show viewers and titles" : "Hide viewers and titles";
   if (anon) $("tbMsg").textContent = "";
   render();
   tbRender();
 });
-window.addEventListener("resize", () => { draw(); drawDaily(); });
+window.addEventListener("resize", () => { draw(); drawDaily(); drawTele(); });
+$("export").addEventListener("click", exportLogs);
+for (const id of ["fSource", "fRes", "fState", "fResult"]) $(id).addEventListener("change", () => render());
+$("fText").addEventListener("input", () => render());
+$("fClear").addEventListener("click", () => { for (const id of ["fText", "fSource", "fRes", "fState"]) $(id).value = ""; render(); });
+for (const r of ["1h", "6h", "24h"]) $("r" + r).addEventListener("click", () => {
+  teleRange = r; teleHover = null;
+  for (const o of ["1h", "6h", "24h"]) $("r" + o).setAttribute("aria-pressed", String(o === r));
+  drawTele();
+});
+$("tsvg").addEventListener("pointermove", ev => {
+  const b = $("tsvg").getBoundingClientRect();
+  teleHover = clamp((ev.clientX - b.left - TELE.L) / (b.width - TELE.L - TELE.R), 0, 1);
+  drawTele();
+});
+$("tsvg").addEventListener("pointerleave", () => { teleHover = null; drawTele(); });
 
 // ----- TorBox tab: only when the server has a TorBox key (and FLOWS_HIDE_VIEWERS is off). Buttons only when it allows them:
 // with FLOWS_PASSWORD set, since they change the TorBox account. -----
@@ -810,11 +1181,12 @@ async function tbPost(body) {
 function tbSay(text, bad) { $("tbMsg").textContent = bad ? "" : text; $("tbApiErr").textContent = bad ? text : ""; clearTimeout(TB.sayT); TB.sayT = setTimeout(() => { $("tbMsg").textContent = ""; }, 8000); }
 function setTab(tb) {
   if (tb && !TB.shown) tb = false;
+  if (document.body.classList.contains("tb") !== tb) $("work").scrollTop = 0;
   document.body.classList.toggle("tb", tb);
   $("tabLive").setAttribute("aria-selected", String(!tb)); $("tabTb").setAttribute("aria-selected", String(tb));
   if (location.hash !== (tb ? "#torbox" : "")) history.replaceState(null, "", tb ? "#torbox" : location.pathname);
   clearTimeout(TB.timer);
-  if (tb) tbLoad();
+  if (tb) tbLoad(); else { draw(); drawDaily(); drawTele(); }
 }
 // Called on every refresh with the server's word on whether there is a tab.
 function tbAvailable(on) {
@@ -946,6 +1318,7 @@ document.addEventListener("click", async ev => {
     catch (e) { window.prompt("Copy the magnet link:", t.magnet); }
     return;
   }
+  const row = ev.target.closest("[data-open]"); if (row) return openDrawer(row.dataset.open);
   const act = ev.target.closest("[data-act]");
   if (act) return tbAct(act);
   const b = ev.target.closest("[data-link]"); if (!b) return;

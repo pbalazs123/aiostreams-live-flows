@@ -58,6 +58,7 @@ READS = (
     "/dashboard/streams/history?limit=8",
     "/dashboard/streams/bandwidth?window=30d",
     "/dashboard/analytics/addons?range=24h",
+    "/dashboard/analytics/overview",
     "/dashboard/system",
 ) + tuple(f"/dashboard/streams/history?limit={SPLIT_PAGE}&offset={i * SPLIT_PAGE}" for i in range(SPLIT_PAGES))
 
@@ -620,7 +621,7 @@ def torbox_loop():
             torbox_poll()
             _problems.discard("torbox")
         except Exception as e:
-            problem("torbox", f"TorBox panel error: {type(e).__name__}")
+            problem("torbox", f"TorBox error: {type(e).__name__}")
         time.sleep(TORBOX_EVERY)
 
 
@@ -732,6 +733,17 @@ def read_streams(data):
     return {"ok": True, "streams": streams, "total_bps": float((data.get("summary") or {}).get("totalBytesPerSec") or 0)}
 
 
+def recent_load(samples):
+    """Only for the small charts, so a sample in another shape is left out instead of losing the server figures."""
+    out = []
+    for x in samples[-60:] if isinstance(samples, list) else []:
+        try:
+            out.append([x["ts"], x["cpu"]["total"], x["memory"]["used"]])
+        except (KeyError, TypeError):
+            continue
+    return out
+
+
 def stats(fetch=True):
     def part(key, ttl, name, fn):
         return cached(key, ttl, lambda: section(name, fn), fetch)
@@ -761,12 +773,20 @@ def stats(fetch=True):
         data, _e = aio_get("/dashboard/system")
         if data is None:
             return None
-        cpu, mem, disk = data.get("cpu") or {}, data.get("memory") or {}, data.get("disk") or {}
+        cpu, mem, disk, process = data.get("cpu") or {}, data.get("memory") or {}, data.get("disk") or {}, data.get("process") or {}
         return {"cpu_pct": cpu.get("total"), "load1": (cpu.get("loadavg") or [None])[0], "cores": cpu.get("cores"),
-                "mem_used": mem.get("used"), "mem_total": mem.get("total"), "disk_used": disk.get("used"), "disk_total": disk.get("total")}
+                "mem_used": mem.get("used"), "mem_total": mem.get("total"), "disk_used": disk.get("used"), "disk_total": disk.get("total"),
+                # AIOStreams' own share, how long it has been up, and its last few minutes of [time, CPU %, memory used].
+                "app_cpu_pct": cpu.get("process"), "app_mem": mem.get("rss"), "uptime_s": process.get("uptimeSec"),
+                "recent": recent_load(data.get("history"))}
+
+    def requests():
+        data, _e = aio_get("/dashboard/analytics/overview")
+        return None if data is None else data.get("requests24h")
 
     return {"addons": part("addons", 60, "addon figures", addons), "bandwidth": part("bandwidth", 300, "daily traffic", bandwidth),
-            "history": part("history", 30, "finished streams", finished), "system": part("system", 10, "server usage", system)}
+            "history": part("history", 30, "finished streams", finished), "system": part("system", 10, "server usage", system),
+            "requests_24h": part("requests", 60, "request count", requests)}
 
 
 def country(ip):
@@ -871,6 +891,8 @@ def poll():
     st = stats(fetch)
     section("traffic split", lambda: count_days(feed, st, fetch))
     version = read_version(fetch)
+    # Figures AIOStreams doesn't report. They are made up, so only the demo has them, and the page hides their panels otherwise.
+    extra = {"telemetry": demo.telemetry(time.time(), HIDE)} if DEMO else {}
     with lock:
         state.update({
             "ready": True,
@@ -884,6 +906,7 @@ def poll():
             "torbox_tab": tab_enabled(),
             "history": list(history),
             "events": list(events)[:15],
+            **extra,
         })
     _beat["at"] = time.monotonic()
 
@@ -1093,7 +1116,7 @@ if __name__ == "__main__":
     if open_to_network():
         log("Warning: other devices on your network can open this page without a password. Set FLOWS_PASSWORD, or FLOWS_BIND=127.0.0.1")
     # Said either way, so a key that never reached the container shows up in the container's log.
-    log("TorBox panel on" if TORBOX_KEY or DEMO else "TorBox panel off: no TORBOX_API_KEY in the container")
+    log("TorBox on" if TORBOX_KEY or DEMO else "TorBox off: no TORBOX_API_KEY in the container")
     threading.Thread(target=poller, daemon=True).start()
     if TORBOX_KEY or DEMO:
         threading.Thread(target=torbox_loop, daemon=True).start()

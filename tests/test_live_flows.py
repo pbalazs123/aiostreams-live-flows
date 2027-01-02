@@ -45,6 +45,7 @@ ANSWERS = {
         {"id": "h3", "transport": "proxy", "username": "pal", "clientIp": "198.51.100.9", "targetKey": "SECRET-KEY", "filename": "Ancient.mkv",
          "displayUrl": SECRET_URL, "bytesServed": 9 * 2**30, "startedAt": 1, "endedAt": 2}]},
     "/api/v1/dashboard/analytics/addons?range=24h": {"addons": [{"presetId": "comet", "requests": 9, "errors": 1, "errorRate": 11.1, "avgLatencyMs": 100}]},
+    "/api/v1/dashboard/analytics/overview": {"totalUsers": 77001, "newUsers": {"d1": 77002}, "requests24h": 4321},
     "/api/v1/dashboard/system": {"cpu": {"cores": 4, "total": 12, "loadavg": [0.5, 0, 0]}, "memory": {"total": 8, "used": 5, "rss": 2}, "disk": {"path": "/SECRET-PATH", "total": 9, "used": 3},
                                  "history": [1], "process": {"pid": 1}},
 }
@@ -159,6 +160,35 @@ class Feed(Base):
         self.assertEqual(lf.state["viewers"]["streams"][0]["pos"], 10)
         self.assertEqual(lf.state["stats"]["system"]["cpu_pct"], 12)
         self.assertEqual(lf.state["stats"]["system"]["mem_used"], 5)
+
+    def test_request_count_is_all_that_is_taken_from_the_overview(self):
+        lf.poll()
+        self.assertEqual(lf.state["stats"]["requests_24h"], 4321)
+        self.assertNotIn("7700", json.dumps(lf.state))
+
+    def test_server_load_history_and_uptime(self):
+        lf.poll()
+        system = lf.state["stats"]["system"]
+        # The fake answers without an uptime and with a history sample in another shape: the other figures stay.
+        self.assertEqual((system["cpu_pct"], system["uptime_s"], system["recent"], system["app_mem"]), (12, None, [], 2))
+        sample = {"ts": 5, "cpu": {"total": 7, "process": 1}, "memory": {"used": 9, "rss": 1}}
+        self.assertEqual(lf.recent_load([sample, 1, {}, {"ts": 1, "cpu": None}]), [[5, 7, 9]])
+        self.assertEqual(len(lf.recent_load([sample] * 500)), 60)
+        self.assertEqual(lf.recent_load({"a": 1}), [])
+
+    def test_made_up_figures_are_for_the_demo_only(self):
+        lf.poll()
+        self.assertNotIn("telemetry", lf.state)
+        import demo
+        with unittest.mock.patch.object(lf, "demo", demo, create=True):
+            lf.DEMO = True
+            lf.poll()
+            self.assertEqual(set(lf.state["telemetry"]["series"]), {"1h", "6h", "24h"})
+            self.assertTrue(lf.state["demo"])
+            self.assertTrue(all(f["title"] for f in lf.state["telemetry"]["flows"]))
+            lf.HIDE = True
+            lf.poll()
+            self.assertFalse(any(f["title"] for f in lf.state["telemetry"]["flows"]))
 
     def test_default_source_labels(self):
         self.assertEqual(lf.source_of("proxy", SECRET_URL), "stream.example.net")
@@ -644,7 +674,7 @@ class TorBox(TorBoxBase):
             with self.assertRaises(SystemExit):
                 lf.torbox_loop()
         self.assertEqual(lf.state["torbox"]["account"]["plan"], "Pro")
-        self.assertEqual([e["text"] for e in lf.events], ["TorBox panel error: RuntimeError"])
+        self.assertEqual([e["text"] for e in lf.events], ["TorBox error: RuntimeError"])
 
     def test_without_a_key_the_page_gets_nothing(self):
         lf.poll()
@@ -1052,6 +1082,19 @@ class PageCode(unittest.TestCase):
         found = re.findall(r'(?:title|aria-label|alt|href|data-name)="\$\{([^}]*)', self.html)
         self.assertGreater(len(found), 5)
         self.assertEqual([x for x in found if not x.startswith("esc(") and x != "nm"], [])
+
+    def test_full_screen_and_no_vertical_scrollbar(self):
+        for rule in ("height: 100dvh", "scrollbar-width: none", "-ms-overflow-style: none", "::-webkit-scrollbar { display: none; }",
+                     "env(safe-area-inset-top)", "env(safe-area-inset-bottom)", "viewport-fit=cover"):
+            self.assertIn(rule, self.html)
+        with open(os.path.join(APP, "manifest.webmanifest"), encoding="utf-8") as f:
+            self.assertEqual(json.load(f)["display"], "standalone")
+
+    def test_both_themes_set_every_colour(self):
+        night = set(re.findall(r"(--[\w-]+):", re.search(r":root \{(.*?)\n\}", self.html, re.S)[1])) - {"--sans", "--mono"}
+        day = set(re.findall(r"(--[\w-]+):", re.search(r':root\[data-theme="day"\] \{(.*?)\n\}', self.html, re.S)[1]))
+        self.assertEqual(night, day)
+        self.assertEqual(set(re.findall(r"var\((--[\w-]+)\)", self.html)) - night, {"--sans", "--mono"})
 
     @unittest.skipUnless(shutil.which("node"), "needs Node")
     def test_page_script(self):

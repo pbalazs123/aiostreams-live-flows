@@ -1,5 +1,26 @@
 # Changelog
 
+## Unreleased
+
+- **New look:** a denser dashboard with a Night and a Day theme. One button in the header steps through System, Day and Night, and
+  your browser remembers it. **Changed:** it starts on System, so a device in light mode now opens in Day
+- The top row adds requests in the last 24 hours, and the addons' average response time and error rate
+- "Server load and health" adds small charts of the last few minutes, the system load, and AIOStreams' own CPU and memory. The header
+  shows how long AIOStreams has been running
+- Filter streams by title, source, resolution or state. The resolution is read from the file name
+- Click a stream, or a finished one, for its details
+- "Export logs" saves a file for bug reports: figures, addon health and the events since you opened the page. It never has IP
+  addresses, usernames, titles, source host names or account details
+- **Removed:** the TorBox panel on the main page, because the TorBox tab has your plan and torrents. Problems with TorBox still show in the
+  status at the top and on the debrid bubble's light. With `FLOWS_HIDE_VIEWERS=1` there is no tab, so only those two remain
+- **Removed:** "Recent events" and the explanation under the page. The events are still in "Export logs"
+- "Recently finished" shows the last 5 streams
+- Addon states are now called Online, Degraded and Failing. The limits are the same
+- Installed as an app, the page fills the whole screen and keeps clear of notches. The scrollbar is hidden
+- Live Flows reads one more AIOStreams feed, for the request count. It still changes nothing there
+- The demo also shows a request pipeline, a cache hit ratio and a request chart. AIOStreams doesn't report these, so they are simulated
+  and only in the demo
+
 ## 0.5.0 (26 December 2026)
 
 - **Changed:** without `FLOWS_PASSWORD` the page only opens on an IP address, `localhost` or a name in the new `FLOWS_HOSTS` setting.

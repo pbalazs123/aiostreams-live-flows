@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.6.0 (2 January 2027)
+## 0.6.0 (not released yet, planned for 2 January 2027)
 
 ### ⚠️ Before you update: change `.env`
 
@@ -20,7 +20,7 @@ AIOSTREAMS_URL=https://aiostreams.example.org
 ```
 
 Then download this release's `compose.yaml`, because the old one doesn't pass these on. All steps are in the README under
-[Update from 0.5.0 or older](https://github.com/pbalazs123/aiostreams-live-flows/blob/v0.6.0/README.md#%EF%B8%8F-update-from-050-or-older), and the way back is right below it. Your saved data stays in the same
+[Update from 0.5.0 or older](README.md#%EF%B8%8F-update-from-050-or-older), and the way back is right below it. Your saved data stays in the same
 `live-flows-data` volume, as long as you don't run `docker compose down -v`.
 
 ### What changed
@@ -41,7 +41,8 @@ Then download this release's `compose.yaml`, because the old one doesn't pass th
 - **New limits:** 64 requests at the same time, 20 wrong page passwords per address in 5 minutes (100 from everyone), and 30 TorBox changes and links
   a minute. Behind a reverse proxy all visitors share one limit unless `FLOWS_TRUSTED_PROXIES` is set. All of them are in the README under
   "Limits on requests"
-- Answers from AIOStreams and TorBox are read up to a size and time limit, and the page says when one was too large
+- Answers from AIOStreams and TorBox are read up to a size and time limit, and the page says when one was too large. One that is nested too deep
+  is refused, because it could stop the whole program in the Docker image
 - Several open TorBox tabs share one request to TorBox
 - What the TorBox buttons send is checked completely before anything goes to TorBox: IDs, names, magnet links and the inside of `.torrent`
   files. Names and links that are too long are refused instead of cut off

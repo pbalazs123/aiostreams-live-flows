@@ -33,7 +33,7 @@ same "The user of the image" "$(docker image inspect -f '{{.Config.User}}' "$ima
 
 echo "== The tests, on the program inside the image"
 docker run --rm --platform "linux/$platform" -v "$source:/src:ro" "$image" sh -c \
-  'cp -r /src /tmp/t && rm -rf /tmp/t/app && ln -s /app /tmp/t/app && cd /tmp/t && python -m unittest discover tests' || fail "the tests"
+  'cp -r /src /tmp/t && rm -rf /tmp/t/app && ln -s /app /tmp/t/app && cd /tmp/t && python -X faulthandler -m unittest discover tests' || fail "the tests, exit code $? (139 is a crash of Python itself)"
 
 echo "== The start, locked down as in compose.yaml"
 docker run -d --name "$name" --platform "linux/$platform" --read-only --cap-drop ALL --security-opt no-new-privileges:true \

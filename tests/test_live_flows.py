@@ -1297,6 +1297,28 @@ class SavedParts(Base):
         lf.load()
         self.assertFalse(os.path.exists(lf.DATA_FILE + ".bad"))
 
+    def test_a_file_nested_too_deep_is_damaged_and_kept(self):
+        for bad in ("[" * 200000, '{"daily": [[%d, 7]], "events": %s%s}' % (lf.DAY_MS, "[" * 200, "]" * 200)):
+            self.write(bad)
+            with unittest.mock.patch.object(lf.json, "loads", side_effect=AssertionError("parsed")):
+                lf.load()
+            self.assertEqual(lf.daily, {})
+            with open(lf.DATA_FILE + ".bad") as f:
+                self.assertEqual(f.read(), bad)
+            os.remove(lf.DATA_FILE + ".bad")
+
+    def test_a_full_file_of_0_5_0_loads_whole(self):
+        now, first = int(time.time() * 1000), 20000 * lf.DAY_MS
+        brackets = '[[[[{{{{ "ü" \\' * 20  # file names can have any number of these
+        saved = {"hidden": False, "history": [[now - 5000 * i, 1.5] for i in range(100, 0, -1)], "events": [{"t": now, "level": "info", "text": brackets}] * 40,
+                 "viewers": {f"{i:010x}": {"ip": "203.0.113.5", "user": brackets, "file": brackets, "requests": 3, "started": now} for i in range(200)},
+                 "daily": [[first + i * lf.DAY_MS, 7 + i] for i in range(400)], "split": {str(first + i * lf.DAY_MS): {"Debrid": 4, brackets: 3} for i in range(400)}}
+        self.write(saved)
+        lf.load()
+        self.assertEqual(os.listdir(self.data.name), ["state.json"])
+        self.assertEqual((sorted(map(list, lf.daily.items())), {str(d): by for d, by in lf.split.items()}), (saved["daily"], saved["split"]))
+        self.assertEqual((list(lf.events), lf._seen["viewers"], len(lf.history)), (saved["events"], saved["viewers"], 101))
+
     def test_endless_numbers_are_ignored(self):
         self.write('{"daily": [[%d, Infinity]], "split": {"%d": {"Debrid": Infinity}}}' % (lf.DAY_MS, lf.DAY_MS))
         lf.load()
@@ -1424,7 +1446,14 @@ class Startup(Base):
         version = released.pop()
         self.assertRegex(version, r"^v\d+\.\d+\.\d+$")
         self.assertIn(f"`FLOWS_VERSION={version[1:]}`", readme)
+        # 0.5.0's own Compose file asks for latest, so every command that uses it has to name the image.
+        for block in re.findall(r"```bash\n(.*?)```", readme, re.S):
+            self.assertEqual("v0.5.0/compose.yaml" in block or "compose.yaml.old > compose.yaml" in block, "aiostreams-live-flows:latest|aiostreams-live-flows:0.5.0|" in block, block)
+            self.assertFalse("v0.5.0/" in block and version + "/" in block, block)
         newest = changelog.split("\n## ")[1]
+        # Both say it, or neither.
+        pending = "not released yet" in newest.split("\n")[0]
+        self.assertEqual([pending] * 3, [f"{version[1:]} isn't released yet" in readme, f"### Install {version[1:]} (pending)" in readme, "**Pending: these steps work once" in readme])
         if newest.startswith("Unreleased"):
             self.assertIn(f"\nFLOWS_VERSION={version[1:]}\n", newest)
         else:
@@ -2505,6 +2534,35 @@ class Sizes(TorBoxBase):
     def closed(self):
         self.assertTrue(self.opened)
         self.assertTrue(all(r.fp is None or r.closed for r in self.opened))
+
+    def test_deep_json_is_refused_before_it_is_parsed(self):
+        # On Alpine the parser would crash the program in a thread, so it must not get that far.
+        with unittest.mock.patch.object(lf.json, "loads", side_effect=AssertionError("parsed")):
+            # Other encodings are refused before the check, which would read them differently.
+            for encoding in ("utf-16", "utf-16-le", "utf-16-be", "utf-32", "latin-1"):
+                with self.assertRaises(ValueError, msg=encoding):
+                    lf.parse_json(('{"ü":' + "[" * 200).encode(encoding))
+            for bad in (b"[" * 200000, b'{"a":' * 101, b'[{"a":' * 51, b'["[",' * 101, b'["\\"",' * 101, b"[" * 101 + b"]" * 101, b'["' + b"]" * 500 + b'",' + b"[" * 100):
+                with self.assertRaisesRegex(ValueError, "nested too deep", msg=bad[:20]):
+                    lf.parse_json(bad)
+        for good in ([[]] * 500, {"a": "[" * 500, "b": '\\"[{' * 200, "c": [{"d": "]"}] * 300}, "[" * 5000):
+            self.assertEqual(lf.parse_json(json.dumps(good).encode()), good)
+        self.assertTrue(lf.parse_json(b"[" * 100 + b"]" * 100))
+        self.assertEqual(lf.parse_json('\ufeff{"ü": "\u5b5b"}'.encode()), {"ü": "\u5b5b"})
+        for bad in ('{"a": 1}'.encode("utf-16-le"), '{"a": 1}'.encode("utf-32"), b'{"a": "\xff"}', b'{"a": "\xed\xa0\x80"}'):
+            with self.assertRaises(ValueError, msg=bad):
+                lf.parse_json(bad)
+        # The parser gets exactly the text that was checked.
+        with unittest.mock.patch.object(lf.json, "loads") as parser:
+            lf.parse_json('["ü"]'.encode())
+        parser.assert_called_once_with('["ü"]')
+        # Not slow on a large answer, or on a text that never ends.
+        start = time.monotonic()
+        lf.parse_json(json.dumps([{"name": 'a "quoted" \\ name', "files": [1, 2]}] * 50000).encode())
+        for bad in (b'[' * 101 + b'"' + b'\\"' * 2000000, b'{}' * 101 + b'"' * 4000001):
+            with self.assertRaises(ValueError):
+                lf.parse_json(bad)
+        self.assertLess(time.monotonic() - start, 10)
 
     def test_reading_stops_at_the_limit(self):
         class Endless:

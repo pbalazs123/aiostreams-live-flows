@@ -28,9 +28,13 @@
 
 ---
 
+> [!IMPORTANT]
+> **0.6.0 isn't released yet, and this page already describes it.** The current release is 0.5.0: [install 0.5.0](#install-050-the-current-release).
+> Its features and settings are in [the 0.5.0 README](https://github.com/pbalazs123/aiostreams-live-flows/blob/v0.5.0/README.md).
+
 <p align="center">
   <img src="assets/screenshots/dashboard-live.webp" alt="The dashboard running in demo mode: key figures, server load, addon health, the stream path and viewers update every 2 seconds, first in the Night theme and then in Day" width="900"/><br/>
-  <i>Demo mode, recorded live. Every viewer, address and file here is simulated. The request chart, cache hit ratio, event loop lag and connection counts exist only in the demo</i>
+  <i>0.6.0 in demo mode, recorded live. Every viewer, address and file here is simulated. The request chart, cache hit ratio, event loop lag and connection counts exist only in the demo</i>
 </p>
 
 ## ✨ Features
@@ -67,6 +71,28 @@ Then open <http://127.0.0.1:8300>.
 ---
 
 ## 📦 Install
+
+### Install 0.5.0 (the current release)
+
+You need AIOStreams running in Docker with password login turned on. First do steps 1 and 2 [below](#install-060-pending), which are the same. Then take
+0.5.0's files and its own image. Use these lines and not step 3 of the 0.5.0 README, which downloads the files of 0.6.0 now:
+
+```bash
+mkdir aiostreams-live-flows && cd aiostreams-live-flows
+curl -fsSL https://raw.githubusercontent.com/pbalazs123/aiostreams-live-flows/v0.5.0/compose.yaml | sed 's|aiostreams-live-flows:latest|aiostreams-live-flows:0.5.0|' > compose.yaml
+curl -fsSL https://raw.githubusercontent.com/pbalazs123/aiostreams-live-flows/v0.5.0/.env.example -o .env
+chmod 600 .env
+nano .env
+```
+
+Set `AIOSTREAMS_NETWORK` to the network from step 2, `AIOSTREAMS_USER` and `AIOSTREAMS_PASSWORD` to the user from step 1, and `FLOWS_PASSWORD` to a new password for the
+page. 0.5.0 also starts without `FLOWS_PASSWORD`, but then the page opens without one. Start it with `docker compose up -d` and open <http://127.0.0.1:8300>.
+
+Already running 0.5.0? Keep your files as they are until 0.6.0 is out.
+
+### Install 0.6.0 (pending)
+
+**These steps don't work yet:** the `v0.6.0` files and the image `0.6.0` appear with the release.
 
 You need AIOStreams running in Docker with password login turned on, and an HTTPS address for it. Without HTTPS, read
 [The connection to AIOStreams](#the-connection-to-aiostreams) first. Live Flows doesn't start until the address, the login and a page
@@ -118,6 +144,8 @@ download the new release's file first (or copy the change into your own). With `
 saved data), then remove the `liveflows` user from AIOStreams.
 
 ### ⬆️ Update from 0.5.0 or older
+
+**Pending: these steps work once 0.6.0 is released.**
 
 0.6.0 doesn't start without changes to `.env` and a new `compose.yaml`. Your saved chart and daily traffic stay: both versions use the same
 `live-flows-data` volume. Do everything in the folder you installed it in, because Docker Compose names the volume after the folder. From

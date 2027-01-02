@@ -136,6 +136,8 @@ TORBOX_TORRENT_OPS = ("reannounce", "resume", "delete")
 TORRENT_MAX = 5 * 2**20
 TORRENT_ITEMS = 500_000         # values in a .torrent: one of 5 MB that lists 50,000 files has about 350,000
 TORRENT_DEPTH = 100
+JSON_DEPTH = 100
+JSON_PARTS = re.compile(r'"(?:[^"\\]+|\\.)*"?|[][{}]', re.S)  # a whole text, so brackets inside it don't count, or one bracket
 NAME_MAX, FILE_NAME_MAX, LABEL_MAX, MAGNET_MAX = 300, 255, 4096, 8000
 # TorBox's rules for a new name: above 1 and below 200 characters, and it takes these characters out itself (api-docs.torbox.app, checked 2027-01-02).
 RENAME_MIN, RENAME_MAX, RENAME_REMOVED = 2, 199, re.compile(r'[<>:"/\\|?*]')
@@ -247,7 +249,7 @@ def read_saved():
     _saved["unreadable"] = False
     try:
         with open(DATA_FILE) as f:
-            saved = json.load(f)
+            saved = load_json(f.read())
         if not isinstance(saved, dict):
             raise ValueError("not an object")
     except FileNotFoundError:
@@ -257,7 +259,7 @@ def read_saved():
         _saved["unreadable"] = True
         log(f"Can't read {DATA_FILE}, so it is left alone and nothing is saved until a restart: {type(e).__name__}")
         return
-    except (ValueError, RecursionError):
+    except ValueError:
         saved, damaged = {}, ["everything"]
     else:
         damaged = []
@@ -587,11 +589,24 @@ def read_all(answer, limit):
     return b"".join(parts)
 
 
-def parse_json(body):
+def load_json(text):
+    """Checks the nesting first. Python's reader calls itself for every level, and on Alpine a thread's small stack can end before Python's own limit:
+    that doesn't raise an error, it ends the whole program."""
+    if text.count("[") + text.count("{") > JSON_DEPTH:
+        depth = 0
+        for part in JSON_PARTS.finditer(text):
+            depth += {"[": 1, "{": 1, "]": -1, "}": -1}.get(part[0], 0)
+            if depth > JSON_DEPTH:
+                raise ValueError("nested too deep")
     try:
-        return json.loads(body)
+        return json.loads(text)
     except RecursionError:
         raise ValueError("nested too deep") from None
+
+
+def parse_json(body):
+    """JSON from the network is UTF-8. json.loads would also guess other encodings, in which the check above reads something else than the parser."""
+    return load_json(body.decode("utf-8-sig"))
 
 
 class Deadline(io.RawIOBase):

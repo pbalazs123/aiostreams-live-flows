@@ -91,13 +91,12 @@ been started.
 
 ## Still open
 
-Nothing in this list has been done for 0.6.0 yet. These need a machine with Docker, or the first real run on GitHub:
+0.6.0 isn't released yet. The build, the scan and `smoke.sh` on both platforms run on GitHub for every push to `main`: look at the run of the commit that gets
+the tag. These are left:
 
-- [ ] The first build with the pinned base and Alpine's updates, and its scan
-- [ ] `smoke.sh` on amd64 and arm64. Until now it only ran against stand-ins for Docker and Skopeo
+- [ ] The update from 0.5.0 and the way back, with a password, test data and a volume made for it: the daily traffic is there after both
 - [ ] The first `publish` run, which also shows that Skopeo copies the file with its digests unchanged
 - [ ] The queue between two `publish` runs. The decision about `latest` is covered by the tests, the waiting is GitHub's
-- [ ] Starting 0.5.0 again after 0.6.0, with the steps in the README
 
 ## Start and update
 
